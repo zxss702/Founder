@@ -5,6 +5,7 @@
 #include "UndoManager.h"
 #include <propkey.h>
 #include "SettingsStore.h"
+#include "ZipService.h"
 
 using namespace winrt;
 using namespace winrt::Microsoft::UI::Xaml::Media;
@@ -333,6 +334,10 @@ namespace FounderCore
     std::vector<FileEntry> FileSystemService::ListDirectory(std::wstring const& path, bool showHidden, bool showExtensions, bool showDotFiles)
     {
         std::vector<FileEntry> items;
+        if (ZipService::IsZipVirtualPath(path))
+        {
+            return ZipService::ListDirectory(path, showExtensions);
+        }
         if (path == L"founder://recyclebin")
         {
             return ListShellVirtualFolder(FOLDERID_RecycleBinFolder, true);
@@ -586,6 +591,10 @@ namespace FounderCore
 
     DetailedFileInfo FileSystemService::GetDetailedInfo(std::wstring const& path)
     {
+        if (ZipService::IsZipVirtualPath(path))
+        {
+            return ZipService::GetDetailedInfo(path);
+        }
         DetailedFileInfo info;
         info.fullPath = path;
         std::filesystem::path fp(path);
@@ -970,24 +979,8 @@ namespace FounderCore
 
     bool FileSystemService::ExtractZip(std::wstring const& zipPath)
     {
-        std::filesystem::path zp(zipPath);
-        auto outDir = zp.parent_path() / zp.stem();
-        std::error_code ec;
-        std::filesystem::create_directories(outDir, ec);
-        std::wstring args = L"-x -f \"" + zipPath + L"\" -C \"" + outDir.wstring() + L"\"";
-        SHELLEXECUTEINFOW sei{};
-        sei.cbSize = sizeof(sei);
-        sei.fMask = SEE_MASK_NOCLOSEPROCESS;
-        sei.lpFile = L"tar.exe";
-        sei.lpParameters = args.c_str();
-        sei.nShow = SW_HIDE;
-        if (ShellExecuteExW(&sei) && sei.hProcess)
-        {
-            WaitForSingleObject(sei.hProcess, 30000);
-            CloseHandle(sei.hProcess);
-            return true;
-        }
-        return false;
+        std::atomic<bool> cancel{ false };
+        return ZipService::ExtractAll(zipPath, ZipService::GetDefaultExtractDestination(zipPath), cancel);
     }
 
     bool FileSystemService::CopyPathsToClipboard(std::vector<std::wstring> const& paths, bool isCut)
@@ -1076,6 +1069,11 @@ namespace FounderCore
     {
         outBytes = 0;
         outItemCount = 0;
+        if (ZipService::IsZipVirtualPath(path))
+        {
+            ZipService::ComputeFolderStats(path, cancelFlag, outBytes, outItemCount);
+            return;
+        }
         std::error_code ec;
         std::vector<std::filesystem::path> stack;
         stack.push_back(path);
@@ -1233,7 +1231,8 @@ namespace FounderCore
     {
         Stop();
         if (path.empty() || path == L"THIS_PC" || path == L"RECENTS" || path == L"APPS" ||
-            path.rfind(L"TAG:", 0) == 0 || path.rfind(L"founder://", 0) == 0)
+            path.rfind(L"TAG:", 0) == 0 || path.rfind(L"founder://", 0) == 0 ||
+            ZipService::IsZipVirtualPath(path))
             return;
 
         m_stopEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
@@ -1322,7 +1321,8 @@ namespace FounderCore
     {
         ItemCapabilities cap{};
         if (path.empty() || path == L"THIS_PC" || path == L"RECENTS" || path == L"APPS" ||
-            path.rfind(L"founder://", 0) == 0 || path.rfind(L"TAG:", 0) == 0)
+            path.rfind(L"founder://", 0) == 0 || path.rfind(L"TAG:", 0) == 0 ||
+            ZipService::IsZipVirtualPath(path))
         {
             cap.isVirtual = true;
             cap.canRename = false;

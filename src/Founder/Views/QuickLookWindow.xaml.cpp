@@ -6,6 +6,7 @@
 #include "ThumbnailCache.h"
 #include "WindowManager.h"
 #include "OfficePreviewParser.h"
+#include "ZipService.h"
 #include <winrt/Windows.Media.Playback.h>
 #include <winrt/Windows.Data.Pdf.h>
 #include <winrt/Windows.Storage.FileProperties.h>
@@ -1411,6 +1412,57 @@ namespace winrt::Founder::implementation
 
         auto info = ::FounderCore::FileSystemService::GetDetailedInfo(filePath);
         m_isDirectory = info.isDirectory;
+
+        // If this is a file inside a .zip archive, extract on-demand to deterministic temp cache and preview it
+        if (!m_isDirectory && ::FounderCore::ZipService::IsZipVirtualPath(filePath))
+        {
+            std::wstring displayName = info.name.empty() ? ::FounderCore::ZipService::GetDisplayName(filePath) : info.name;
+            m_mode = ContentMode::Fallback;
+            LeftActionsPanel().Visibility(Visibility::Collapsed);
+            CenterTitleText().Text(displayName);
+            CenterTitleText().Visibility(Visibility::Collapsed);
+            Title(displayName);
+
+            ImageScrollViewer().Visibility(Visibility::Collapsed);
+            MediaHostGrid().Visibility(Visibility::Collapsed);
+            TextScrollViewer().Visibility(Visibility::Collapsed);
+            DocumentScrollViewer().Visibility(Visibility::Collapsed);
+            SpreadsheetScrollViewer().Visibility(Visibility::Collapsed);
+            FallbackCardPanel().Visibility(Visibility::Visible);
+
+            if (resizeWindow) PositionAndSizeWindow(520.0f, 270.0f, 460.0f, 240.0f);
+            FallbackTitleText().Text(displayName);
+            FallbackLine1Text().Text(::FounderCore::I18n::HTr(L"正在提取预览...", L"Extracting preview..."));
+            FallbackLine2Text().Visibility(Visibility::Collapsed);
+            if (auto thumb = ::FounderCore::ThumbnailCache::DecodeShellThumbnail(filePath, 256, false, 0))
+                FallbackIconImage().Source(::FounderCore::ThumbnailCache::CreateImageSourceOnUIThread(*thumb));
+            else
+                FallbackIconImage().Source(nullptr);
+
+            auto dq = DispatcherQueue();
+            std::wstring zipVirtualPath = filePath;
+            std::thread([this, zipVirtualPath, dq, gen, resizeWindow]()
+            {
+                std::wstring extractedPath;
+                std::wstring err;
+                bool ok = ::FounderCore::ZipService::ExtractEntryToTempCache(zipVirtualPath, extractedPath, &err);
+                dq.TryEnqueue([this, ok, extractedPath, err, gen, resizeWindow]()
+                {
+                    if (!m_isOpen || m_loadGeneration != gen) return;
+                    if (ok && !extractedPath.empty())
+                    {
+                        LoadPathContent(extractedPath, resizeWindow);
+                    }
+                    else
+                    {
+                        FallbackLine1Text().Text(err.empty()
+                            ? ::FounderCore::I18n::HTr(L"无法预览此压缩文件项目。", L"Unable to preview this archive entry.")
+                            : winrt::hstring(err));
+                    }
+                });
+            }).detach();
+            return;
+        }
         std::wstring ext = ToLowerExt(filePath);
         std::wstring fileName = info.name.empty() ? std::filesystem::path(filePath).filename().wstring() : info.name;
         if (fileName.empty()) fileName = filePath;
