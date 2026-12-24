@@ -1,0 +1,742 @@
+<?xml version="1.0" encoding="utf-8"?>
+<Window
+    x:Class="Founder.MainWindow"
+    xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+    xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+    xmlns:local="using:Founder"
+    Title="Founder">
+
+    <Grid x:Name="RootGrid" Background="Transparent" PreviewKeyDown="OnRootPreviewKeyDown" AllowDrop="True" DragOver="OnCanvasDragOver" Drop="OnCanvasDrop">
+        <Grid.ColumnDefinitions>
+            <ColumnDefinition x:Name="SidebarColumn" Width="216" MinWidth="160" MaxWidth="360" />
+            <ColumnDefinition Width="*" />
+        </Grid.ColumnDefinitions>
+
+        <!-- Full-width draggable TitleBar surface behind interactive header controls -->
+        <Grid x:Name="TitleBarDragRegion" Grid.ColumnSpan="2" Height="48" VerticalAlignment="Top" Background="Transparent" />
+
+        <!-- ==================== LEFT FULL-HEIGHT MICA SIDEBAR (Flush Top & Bottom, Resizable) ==================== -->
+        <Grid x:Name="SidebarGrid" Grid.Column="0" Background="Transparent">
+            <!-- Crisp 1px divider line flush at the exact right edge of Sidebar -->
+            <Border Width="1" HorizontalAlignment="Right" Background="{ThemeResource FinderDividerBrush}" IsHitTestVisible="False" />
+
+            <!-- Sidebar Scrollable Sections (个人收藏 / 位置 / 标签) flush to VERY TOP & VERY BOTTOM -->
+            <ScrollViewer x:Name="SidebarScrollViewer" VerticalScrollBarVisibility="Auto" Padding="0">
+                <StackPanel Spacing="10" Padding="8,14,8,8">
+                    <!-- Favorites (Drag-and-Drop Reorderable with macOS blue insertion line + Drop Target + Drag-out to remove) -->
+                    <StackPanel x:Name="FavoritesSection" Spacing="2">
+                        <TextBlock x:Name="SbFavoritesHeaderText" Text="个人收藏" FontSize="11" FontWeight="SemiBold" Foreground="{ThemeResource TextFillColorTertiaryBrush}" Margin="10,2,0,2" />
+                        <Grid x:Name="FavoritesListHost">
+                        <ListView x:Name="FavoritesListView"
+                                  SelectionMode="Single"
+                                  IsItemClickEnabled="True"
+                                  CanDragItems="True"
+                                  CanReorderItems="False"
+                                  AllowDrop="True"
+                                  ItemContainerStyle="{StaticResource FinderSidebarItemStyle}"
+                                  ItemClick="OnSidebarFavoriteClick"
+                                  DragItemsStarting="OnFavoritesDragStarting"
+                                  DragItemsCompleted="OnFavoritesDragCompleted"
+                                  DragOver="OnSidebarDragOver"
+                                  DragLeave="OnSidebarDragLeave"
+                                  Drop="OnSidebarDrop"
+                                  ScrollViewer.VerticalScrollMode="Disabled">
+                            <ListView.ItemContainerTransitions>
+                                <TransitionCollection />
+                            </ListView.ItemContainerTransitions>
+                            <ListView.ItemTemplate>
+                                <DataTemplate x:DataType="local:SidebarItem">
+                                    <Grid Padding="8,5" ColumnSpacing="9" Background="Transparent" RightTapped="OnSidebarItemRightTapped">
+                                        <Grid.ColumnDefinitions>
+                                            <ColumnDefinition Width="Auto" />
+                                            <ColumnDefinition Width="*" />
+                                        </Grid.ColumnDefinitions>
+                                        <FontIcon Grid.Column="0" Glyph="{x:Bind IconGlyph, Mode=OneWay}" FontSize="15" Foreground="{ThemeResource AccentTextFillColorPrimaryBrush}" VerticalAlignment="Center" />
+                                        <TextBlock Grid.Column="1" Text="{x:Bind Title, Mode=OneWay}" FontSize="13" VerticalAlignment="Center" TextTrimming="CharacterEllipsis" />
+                                    </Grid>
+                                </DataTemplate>
+                            </ListView.ItemTemplate>
+                        </ListView>
+                        
+                        </Grid>
+                        <Border x:Name="FavoritesDragSpacer"
+                                Height="0"
+                                IsHitTestVisible="False" />
+                    </StackPanel>
+
+                    <!-- Locations (Can drag OUT into Favorites; accepts file drops onto Drives and Recycle Bin) -->
+                    <StackPanel x:Name="LocationsSection" Spacing="2">
+                        <TextBlock x:Name="SbLocationsHeaderText" Text="位置" FontSize="11" FontWeight="SemiBold" Foreground="{ThemeResource TextFillColorTertiaryBrush}" Margin="10,2,0,2" />
+                        <ListView x:Name="LocationsListView"
+                                  SelectionMode="Single"
+                                  IsItemClickEnabled="True"
+                                  CanDragItems="True"
+                                  CanReorderItems="False"
+                                  AllowDrop="True"
+                                  ItemContainerStyle="{StaticResource FinderSidebarItemStyle}"
+                                  ItemClick="OnSidebarLocationClick"
+                                  DragItemsStarting="OnLocationsDragStarting"
+                                  DragItemsCompleted="OnLocationsDragCompleted"
+                                  DragOver="OnLocationsDragOver"
+                                  DragLeave="OnLocationsDragLeave"
+                                  Drop="OnLocationsDrop"
+                                  ScrollViewer.VerticalScrollMode="Disabled">
+                            <ListView.ItemContainerTransitions>
+                                <TransitionCollection />
+                            </ListView.ItemContainerTransitions>
+                            <ListView.ItemTemplate>
+                                <DataTemplate x:DataType="local:SidebarItem">
+                                    <Grid Padding="8,5" ColumnSpacing="8">
+                                        <Grid.ColumnDefinitions>
+                                            <ColumnDefinition Width="Auto" />
+                                            <ColumnDefinition Width="*" />
+                                            <ColumnDefinition Width="Auto" />
+                                        </Grid.ColumnDefinitions>
+                                        <FontIcon Grid.Column="0" Glyph="{x:Bind IconGlyph, Mode=OneWay}" FontSize="15" Foreground="{ThemeResource TextFillColorSecondaryBrush}" VerticalAlignment="Center" />
+                                        <TextBlock Grid.Column="1" Text="{x:Bind Title, Mode=OneWay}" FontSize="13" VerticalAlignment="Center" TextTrimming="CharacterEllipsis" />
+                                        <Button Grid.Column="2"
+                                                Tag="{x:Bind Path, Mode=OneWay}"
+                                                Visibility="{x:Bind EjectVisibility, Mode=OneWay}"
+                                                Click="OnSidebarEjectClick"
+                                                ToolTipService.ToolTip="推出"
+                                                Background="Transparent"
+                                                BorderThickness="0"
+                                                CornerRadius="4"
+                                                Width="24"
+                                                Height="24"
+                                                Padding="0"
+                                                VerticalAlignment="Center">
+                                            <FontIcon Glyph="&#xF847;" FontSize="12" Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
+                                        </Button>
+                                    </Grid>
+                                </DataTemplate>
+                            </ListView.ItemTemplate>
+                        </ListView>
+                    </StackPanel>
+
+                    <!-- Tags (Reorderable within Tags ONLY) -->
+                    <StackPanel x:Name="TagsSection" Spacing="2">
+                        <TextBlock x:Name="SbTagsHeaderText" Text="标签" FontSize="11" FontWeight="SemiBold" Foreground="{ThemeResource TextFillColorTertiaryBrush}" Margin="10,2,0,2" />
+                        <Grid x:Name="TagsListHost">
+                        <ListView x:Name="TagsListView"
+                                  SelectionMode="Single"
+                                  IsItemClickEnabled="True"
+                                  CanDragItems="True"
+                                  CanReorderItems="False"
+                                  AllowDrop="True"
+                                  ItemContainerStyle="{StaticResource FinderSidebarItemStyle}"
+                                  ItemClick="OnSidebarTagClick"
+                                  DragItemsStarting="OnTagsDragStarting"
+                                  DragItemsCompleted="OnTagsDragCompleted"
+                                  DragOver="OnTagsDragOver"
+                                  DragLeave="OnTagsDragLeave"
+                                  Drop="OnTagsDrop"
+                                  ScrollViewer.VerticalScrollMode="Disabled">
+                            <ListView.ItemContainerTransitions>
+                                <TransitionCollection />
+                            </ListView.ItemContainerTransitions>
+                            <ListView.ItemTemplate>
+                                <DataTemplate x:DataType="local:SidebarItem">
+                                    <Grid Padding="8,5" ColumnSpacing="9" Background="Transparent" RightTapped="OnSidebarItemRightTapped">
+                                        <Grid.ColumnDefinitions>
+                                            <ColumnDefinition Width="Auto" />
+                                            <ColumnDefinition Width="*" />
+                                        </Grid.ColumnDefinitions>
+                                        <Ellipse Grid.Column="0" Width="10" Height="10" VerticalAlignment="Center" Fill="{x:Bind TagColorHex, Mode=OneWay}" />
+                                        <TextBlock Grid.Column="1" Text="{x:Bind Title, Mode=OneWay}" FontSize="13" VerticalAlignment="Center" TextTrimming="CharacterEllipsis" />
+                                    </Grid>
+                                </DataTemplate>
+                            </ListView.ItemTemplate>
+                        </ListView>
+                        </Grid>
+                    </StackPanel>
+                </StackPanel>
+            </ScrollViewer>
+        </Grid>
+
+        <!-- ==================== RIGHT MAIN CONTENT PANE (Clean White / Dark Surface) ==================== -->
+        <Grid x:Name="MainContentGrid" Grid.Column="1" Background="{ThemeResource FinderMainPaneBackground}">
+            <Grid.RowDefinitions>
+                <RowDefinition Height="48" />
+                <RowDefinition Height="Auto" />
+                <RowDefinition Height="Auto" />
+                <RowDefinition Height="*" />
+                <RowDefinition Height="Auto" />
+                <RowDefinition Height="Auto" />
+            </Grid.RowDefinitions>
+
+            <!-- CLEAN WINUI 3 FLUENT TOOLBAR (48px matching Tall Caption Buttons, Full Empty Space Draggable) -->
+            <Grid x:Name="ToolbarGrid" Grid.Row="0" Background="{ThemeResource FinderToolbarBackground}" Padding="8,0,0,0" DoubleTapped="OnToolbarDoubleTapped">
+                <Grid.ColumnDefinitions>
+                    <ColumnDefinition Width="*" MinWidth="74" />
+                    <ColumnDefinition Width="Auto" />
+                    <ColumnDefinition x:Name="CaptionButtonsSpacerCol" Width="138" />
+                </Grid.ColumnDefinitions>
+
+                <!-- Left: Back/Forward + Shrinkable Draggable Folder Title -->
+                <Grid Grid.Column="0" VerticalAlignment="Center">
+                    <Grid.ColumnDefinitions>
+                        <ColumnDefinition Width="Auto" />
+                        <ColumnDefinition Width="Auto" />
+                        <ColumnDefinition Width="*" />
+                    </Grid.ColumnDefinitions>
+                    <Button x:Name="BackBtn" Grid.Column="0" Style="{StaticResource FinderToolbarButtonStyle}" ToolTipService.ToolTip="后退" Click="OnBackClick" IsEnabled="False">
+                        <FontIcon Glyph="&#xE76B;" FontSize="14" />
+                    </Button>
+                    <Button x:Name="ForwardBtn" Grid.Column="1" Style="{StaticResource FinderToolbarButtonStyle}" Margin="2,0,0,0" ToolTipService.ToolTip="前进" Click="OnForwardClick" IsEnabled="False">
+                        <FontIcon Glyph="&#xE76C;" FontSize="14" />
+                    </Button>
+                    <TextBlock x:Name="CurrentFolderTitle" Grid.Column="2" Text="Founder" FontSize="15" FontWeight="SemiBold"
+                               VerticalAlignment="Center" Margin="8,0,8,0"
+                               TextTrimming="CharacterEllipsis" IsHitTestVisible="False" />
+                </Grid>
+
+                <!-- Right: Responsive View Switcher | Sort | Tag | More(...) | Collapsible Search -->
+                <StackPanel x:Name="ToolbarRightControls" Grid.Column="1" Orientation="Horizontal" Spacing="4" VerticalAlignment="Center" Margin="0,0,4,0">
+                    <!-- Compact View Dropdown (shown on narrow windows < 760 DIPs) -->
+                    <Button x:Name="ViewCompactBtn" Visibility="Collapsed" Style="{StaticResource FinderToolbarButtonStyle}" ToolTipService.ToolTip="切换视图">
+                        <StackPanel Orientation="Horizontal" Spacing="3">
+                            <FontIcon x:Name="ViewCompactIcon" Glyph="&#xF0E2;" FontSize="15" />
+                            <FontIcon Glyph="&#xE70D;" FontSize="9" />
+                        </StackPanel>
+                        <Button.Flyout>
+                            <MenuFlyout>
+                                <ToggleMenuFlyoutItem x:Name="CompactViewIconItem" Text="图标" IsChecked="True" Click="OnViewModeClick" Tag="0" />
+                                <ToggleMenuFlyoutItem x:Name="CompactViewListItem" Text="列表" Click="OnViewModeClick" Tag="1" />
+                                <ToggleMenuFlyoutItem x:Name="CompactViewColumnItem" Text="分栏" Click="OnViewModeClick" Tag="2" />
+                                <ToggleMenuFlyoutItem x:Name="CompactViewGalleryItem" Text="画廊" Click="OnViewModeClick" Tag="3" />
+                            </MenuFlyout>
+                        </Button.Flyout>
+                    </Button>
+
+                    <Border x:Name="ViewSegmentedContainer" Background="{ThemeResource FinderSegmentedBg}" CornerRadius="6" Padding="2">
+                        <StackPanel Orientation="Horizontal" Spacing="1">
+                            <ToggleButton x:Name="ViewIconBtn" Style="{StaticResource FinderSegmentedToggleStyle}" IsChecked="True" ToolTipService.ToolTip="图标" Click="OnViewModeClick" Tag="0">
+                                <FontIcon Glyph="&#xF0E2;" FontSize="15" />
+                            </ToggleButton>
+                            <ToggleButton x:Name="ViewListBtn" Style="{StaticResource FinderSegmentedToggleStyle}" ToolTipService.ToolTip="列表" Click="OnViewModeClick" Tag="1">
+                                <FontIcon Glyph="&#xE8FD;" FontSize="15" />
+                            </ToggleButton>
+                            <ToggleButton x:Name="ViewColumnBtn" Style="{StaticResource FinderSegmentedToggleStyle}" ToolTipService.ToolTip="分栏" Click="OnViewModeClick" Tag="2">
+                                <FontIcon Glyph="&#xE90D;" FontSize="15" />
+                            </ToggleButton>
+                            <ToggleButton x:Name="ViewGalleryBtn" Style="{StaticResource FinderSegmentedToggleStyle}" ToolTipService.ToolTip="画廊" Click="OnViewModeClick" Tag="3">
+                                <FontIcon Glyph="&#xE8B9;" FontSize="15" />
+                            </ToggleButton>
+                        </StackPanel>
+                    </Border>
+
+                    <!-- Sort Dropdown -->
+                    <Button x:Name="SortBtn" Style="{StaticResource FinderToolbarButtonStyle}" ToolTipService.ToolTip="排序方式">
+                        <StackPanel Orientation="Horizontal" Spacing="2">
+                            <FontIcon Glyph="&#xE8CB;" FontSize="15" />
+                            <FontIcon Glyph="&#xE70D;" FontSize="9" />
+                        </StackPanel>
+                        <Button.Flyout>
+                            <MenuFlyout>
+                                <ToggleMenuFlyoutItem x:Name="SortNameItem" Text="名称" IsChecked="True" Click="OnSortModeClick" Tag="0" />
+                                <ToggleMenuFlyoutItem x:Name="SortKindItem" Text="种类" Click="OnSortModeClick" Tag="3" />
+                                <ToggleMenuFlyoutItem x:Name="SortAppItem" Text="应用程序" Click="OnSortModeClick" Tag="4" />
+                                <ToggleMenuFlyoutItem x:Name="SortLastOpenedItem" Text="上次打开日期" Click="OnSortModeClick" Tag="5" />
+                                <ToggleMenuFlyoutItem x:Name="SortDateAddedItem" Text="添加日期" Click="OnSortModeClick" Tag="6" />
+                                <ToggleMenuFlyoutItem x:Name="SortDateModifiedItem" Text="修改日期" Click="OnSortModeClick" Tag="1" />
+                                <ToggleMenuFlyoutItem x:Name="SortDateCreatedItem" Text="创建日期" Click="OnSortModeClick" Tag="7" />
+                                <ToggleMenuFlyoutItem x:Name="SortSizeItem" Text="大小" Click="OnSortModeClick" Tag="2" />
+                                <ToggleMenuFlyoutItem x:Name="SortTagsItem" Text="标签" Click="OnSortModeClick" Tag="8" />
+                                <MenuFlyoutSeparator />
+                                <ToggleMenuFlyoutItem x:Name="SortAscItem" Text="升序" IsChecked="True" Click="OnSortAscClick" />
+                                <ToggleMenuFlyoutItem x:Name="SortDescItem" Text="降序" Click="OnSortDescClick" />
+                            </MenuFlyout>
+                        </Button.Flyout>
+                    </Button>
+
+                    <!-- Tag Quick Filter / Assign -->
+                    <Button x:Name="TagBtn" Style="{StaticResource FinderToolbarButtonStyle}" ToolTipService.ToolTip="标签">
+                        <FontIcon Glyph="&#xE8EC;" FontSize="15" />
+                        <Button.Flyout>
+                            <Flyout x:Name="ToolbarTagFlyout" Placement="BottomEdgeAlignedRight" ShouldConstrainToRootBounds="False" Opening="OnToolbarTagFlyoutOpening">
+                                <Flyout.FlyoutPresenterStyle>
+                                    <Style TargetType="FlyoutPresenter">
+                                        <Setter Property="MinWidth" Value="276" />
+                                        <Setter Property="MaxWidth" Value="310" />
+                                        <Setter Property="MinHeight" Value="240" />
+                                        <Setter Property="MaxHeight" Value="420" />
+                                        <Setter Property="Padding" Value="12,10,12,10" />
+                                        <Setter Property="CornerRadius" Value="10" />
+                                    </Style>
+                                </Flyout.FlyoutPresenterStyle>
+                            </Flyout>
+                        </Button.Flyout>
+                    </Button>
+
+                    <!-- More Actions (...) -->
+                    <Button x:Name="MoreBtn" Style="{StaticResource FinderToolbarButtonStyle}" ToolTipService.ToolTip="更多操作">
+                        <FontIcon Glyph="&#xE712;" FontSize="15" />
+                        <Button.Flyout>
+                            <MenuFlyout Opening="OnMoreFlyoutOpening">
+                                <MenuFlyoutItem x:Name="MoreUndoItem" Text="撤销" IsEnabled="False" Click="OnUndoClick" />
+                                <MenuFlyoutItem x:Name="MoreRedoItem" Text="重做" IsEnabled="False" Click="OnRedoClick" />
+                                <MenuFlyoutSeparator />
+                                <MenuFlyoutItem x:Name="MoreNewFolderItem" Text="新建文件夹" Click="OnNewFolderClick" />
+                                <MenuFlyoutItem x:Name="MoreNewWindowItem" Text="新建窗口" Click="OnNewWindowClick" />
+                                <MenuFlyoutItem x:Name="MoreGoToFolderItem" Text="前往文件夹..." Click="OnGoToFolderClick" />
+                                <MenuFlyoutSeparator />
+                                <MenuFlyoutItem x:Name="MoreQuickLookItem" Text="快速查看" Click="OnQuickLookClick" />
+                                <MenuFlyoutItem x:Name="MoreGetInfoItem" Text="显示简介" Click="OnGetInfoClick" />
+                                <MenuFlyoutItem x:Name="MoreCopyPathItem" Text="拷贝路径" Click="OnCopyPathClick" />
+                                <MenuFlyoutSeparator />
+                                <MenuFlyoutItem x:Name="ToggleHiddenItem" Text="显示隐藏文件" Click="OnToggleHiddenFilesClick" />
+                                <MenuFlyoutSeparator x:Name="MoreOverflowSep" Visibility="Collapsed" />
+                                <MenuFlyoutSubItem x:Name="MoreSortSubItem" Text="排序方式" Visibility="Collapsed">
+                                    <ToggleMenuFlyoutItem x:Name="MoreSortNameItem" Text="名称" IsChecked="True" Click="OnSortModeClick" Tag="0" />
+                                    <ToggleMenuFlyoutItem x:Name="MoreSortKindItem" Text="种类" Click="OnSortModeClick" Tag="3" />
+                                    <ToggleMenuFlyoutItem x:Name="MoreSortAppItem" Text="应用程序" Click="OnSortModeClick" Tag="4" />
+                                    <ToggleMenuFlyoutItem x:Name="MoreSortLastOpenedItem" Text="上次打开日期" Click="OnSortModeClick" Tag="5" />
+                                    <ToggleMenuFlyoutItem x:Name="MoreSortDateAddedItem" Text="添加日期" Click="OnSortModeClick" Tag="6" />
+                                    <ToggleMenuFlyoutItem x:Name="MoreSortDateModifiedItem" Text="修改日期" Click="OnSortModeClick" Tag="1" />
+                                    <ToggleMenuFlyoutItem x:Name="MoreSortDateCreatedItem" Text="创建日期" Click="OnSortModeClick" Tag="7" />
+                                    <ToggleMenuFlyoutItem x:Name="MoreSortSizeItem" Text="大小" Click="OnSortModeClick" Tag="2" />
+                                    <ToggleMenuFlyoutItem x:Name="MoreSortTagsItem" Text="标签" Click="OnSortModeClick" Tag="8" />
+                                    <MenuFlyoutSeparator />
+                                    <ToggleMenuFlyoutItem x:Name="MoreSortAscItem" Text="升序" IsChecked="True" Click="OnSortAscClick" />
+                                    <ToggleMenuFlyoutItem x:Name="MoreSortDescItem" Text="降序" Click="OnSortDescClick" />
+                                </MenuFlyoutSubItem>
+                                <MenuFlyoutSeparator />
+                                <MenuFlyoutItem x:Name="MoreSettingsItem" Text="Founder 设置" Click="OnOpenSettingsClick">
+                                    <MenuFlyoutItem.Icon>
+                                        <FontIcon Glyph="&#xE713;" />
+                                    </MenuFlyoutItem.Icon>
+                                </MenuFlyoutItem>
+                            </MenuFlyout>
+                        </Button.Flyout>
+                    </Button>
+
+                    <!-- Collapsible Search: Icon Button by default, expands on click / Ctrl+F -->
+                    <Button x:Name="SearchToggleBtn" Style="{StaticResource FinderToolbarButtonStyle}" ToolTipService.ToolTip="搜索 (Ctrl+F)" Click="OnSearchToggleClick">
+                        <FontIcon Glyph="&#xE721;" FontSize="15" />
+                    </Button>
+                    <AutoSuggestBox x:Name="SearchBox"
+                                    Visibility="Collapsed"
+                                    PlaceholderText="搜索"
+                                    QueryIcon="Find"
+                                    Width="190"
+                                    VerticalAlignment="Center"
+                                    TextChanged="OnSearchTextChanged"
+                                    LostFocus="OnSearchLostFocus"
+                                    PreviewKeyDown="OnSearchPreviewKeyDown" />
+                </StackPanel>
+
+                <!-- Dynamic Right Spacer for Windows 11 Tall Caption Buttons -->
+                <Grid Grid.Column="2" Background="Transparent" IsHitTestVisible="False" />
+            </Grid>
+
+            <!-- RECYCLE BIN BANNER (Only visible in founder://recyclebin) -->
+            <Border x:Name="RecycleBinBanner" Grid.Row="2" Visibility="Collapsed" Background="{ThemeResource FinderToolbarBackground}" BorderBrush="{ThemeResource FinderDividerBrush}" BorderThickness="0,1,0,1" Padding="14,6">
+                <Grid>
+                    <TextBlock x:Name="RecycleBinBannerText" Text="回收站中的项目可以右键&quot;放回原处&quot;或清倒。" FontSize="12" Foreground="{ThemeResource TextFillColorSecondaryBrush}" VerticalAlignment="Center" />
+                    <Button x:Name="EmptyRecycleBinBtn" Content="清倒回收站" HorizontalAlignment="Right" Padding="12,4" CornerRadius="5" Click="OnEmptyRecycleBinClick" />
+                </Grid>
+            </Border>
+
+            <!-- ==================== 4 FILE VIEWS STAGE ==================== -->
+            <Grid x:Name="ViewsHost" Grid.Row="3" Background="Transparent" RightTapped="OnCanvasRightTapped">
+                <!-- 1. ICON VIEW (图标视图 - System Accent Pill + 2-Line Wrap + Inline Rename + Drop Target Highlight + Marquee) -->
+                <GridView x:Name="IconGridView"
+                          Visibility="Visible"
+                          Padding="16,12,16,16"
+                          SelectionMode="Extended"
+                          IsItemClickEnabled="False"
+                          ItemContainerStyle="{StaticResource FinderIconGridViewItemStyle}"
+                          DoubleTapped="OnItemDoubleTapped"
+                          SelectionChanged="OnViewSelectionChanged"
+                          RightTapped="OnItemRightTapped"
+                          PointerPressed="OnIconGridPointerPressed"
+                          PointerMoved="OnIconGridPointerMoved"
+                          PointerReleased="OnIconGridPointerReleased"
+                          PointerCaptureLost="OnIconGridPointerCaptureLost"
+                          CanDragItems="True"
+                          DragItemsStarting="OnItemsDragStarting"
+                          ContainerContentChanging="OnContainerContentChanging">
+                    <GridView.ItemContainerTransitions>
+                        <TransitionCollection />
+                    </GridView.ItemContainerTransitions>
+                    <GridView.ItemsPanel>
+                        <ItemsPanelTemplate>
+                            <ItemsWrapGrid x:Name="IconWrapGrid" Orientation="Horizontal" ItemWidth="98" ItemHeight="118" MaximumRowsOrColumns="0" />
+                        </ItemsPanelTemplate>
+                    </GridView.ItemsPanel>
+                    <GridView.ItemTemplate>
+                        <DataTemplate x:DataType="local:FileItem">
+                            <Grid HorizontalAlignment="Stretch" Padding="2,2,2,2" Background="{x:Null}"
+                                  AllowDrop="True"
+                                  DragOver="OnItemDragOver"
+                                  DragLeave="OnItemDragLeave"
+                                  Drop="OnItemDrop">
+                                <StackPanel Spacing="3" HorizontalAlignment="Center" VerticalAlignment="Top" Background="{x:Null}">
+                                    <!-- Icon Box ONLY gets rounded translucent gray selection & drag-over background -->
+                                    <Grid x:Name="IconHitBox" Width="72" Height="72" HorizontalAlignment="Center" Background="Transparent">
+                                        <Border Background="{ThemeResource FinderIconSelectedBg}" CornerRadius="6" Opacity="{x:Bind IconSelectionOpacity, Mode=OneWay}" />
+                                        <Grid Padding="6">
+                                            <FontIcon Glyph="{x:Bind IconGlyph, Mode=OneWay}" Visibility="{x:Bind FallbackIconVisibility, Mode=OneWay}" FontSize="42" Foreground="{ThemeResource AccentTextFillColorPrimaryBrush}" HorizontalAlignment="Center" VerticalAlignment="Center" />
+                                            <Image Source="{x:Bind Thumbnail, Mode=OneWay}" Visibility="{x:Bind ThumbnailVisibility, Mode=OneWay}" Stretch="Uniform" HorizontalAlignment="Center" VerticalAlignment="Center" />
+                                        </Grid>
+                                    </Grid>
+
+                                    <!-- Filename Pill (Uniform System Accent Color across 1 or 2 lines when selected, NEVER bottom-clipped) -->
+                                    <Grid x:Name="NameHitBox" HorizontalAlignment="Center" MaxWidth="94" Margin="0,0,0,0" Background="Transparent" Visibility="{x:Bind NameLabelVisibility, Mode=OneWay}">
+                                        <Border Background="{ThemeResource AccentFillColorDefaultBrush}" CornerRadius="4" Opacity="{x:Bind LabelSelectionOpacity, Mode=OneWay}" HorizontalAlignment="Stretch" VerticalAlignment="Stretch" />
+                                        <Grid Padding="5,2,5,3" HorizontalAlignment="Center">
+                                            <Grid.ColumnDefinitions>
+                                                <ColumnDefinition Width="Auto" />
+                                                <ColumnDefinition Width="*" />
+                                            </Grid.ColumnDefinitions>
+                                            <StackPanel Grid.Column="0" Orientation="Horizontal" Margin="0,0,4,0" VerticalAlignment="Center" Visibility="{x:Bind TagDotVisibility, Mode=OneWay}">
+                                                <Ellipse Width="8" Height="8" Visibility="{x:Bind TagDot1Visibility, Mode=OneWay}" Fill="{x:Bind TagBrush1, Mode=OneWay}" Stroke="#48FFFFFF" StrokeThickness="0.8" />
+                                                <Ellipse Width="8" Height="8" Margin="-3,0,0,0" Visibility="{x:Bind TagDot2Visibility, Mode=OneWay}" Fill="{x:Bind TagBrush2, Mode=OneWay}" Stroke="#48FFFFFF" StrokeThickness="0.8" />
+                                                <Ellipse Width="8" Height="8" Margin="-3,0,0,0" Visibility="{x:Bind TagDot3Visibility, Mode=OneWay}" Fill="{x:Bind TagBrush3, Mode=OneWay}" Stroke="#48FFFFFF" StrokeThickness="0.8" />
+                                            </StackPanel>
+                                            <TextBlock Grid.Column="1" Text="{x:Bind DisplayName, Mode=OneWay}"
+                                                       Visibility="{x:Bind UnselectedVisibility, Mode=OneWay}"
+                                                       Foreground="{ThemeResource FinderLabelNormalFg}"
+                                                       FontSize="12"
+                                                       LineHeight="16"
+                                                       TextAlignment="Center"
+                                                       TextWrapping="Wrap"
+                                                       MaxLines="2"
+                                                       TextTrimming="CharacterEllipsis"
+                                                       MaxWidth="84" />
+                                            <TextBlock Grid.Column="1" Text="{x:Bind DisplayName, Mode=OneWay}"
+                                                       Visibility="{x:Bind SelectedVisibility, Mode=OneWay}"
+                                                       Foreground="#FFFFFF"
+                                                       FontSize="12"
+                                                       LineHeight="16"
+                                                       TextAlignment="Center"
+                                                       TextWrapping="Wrap"
+                                                       MaxLines="2"
+                                                       TextTrimming="CharacterEllipsis"
+                                                       MaxWidth="84" />
+                                        </Grid>
+                                    </Grid>
+                                </StackPanel>
+                            </Grid>
+                        </DataTemplate>
+                    </GridView.ItemTemplate>
+                </GridView>
+
+                <!-- 2. LIST VIEW (列表视图 - Expandable Folders + Alternating Stripes + Real Shell Icons + Column Header Right-Click Menu) -->
+                <Grid x:Name="ListViewContainer" Visibility="Collapsed">
+                    <Grid.RowDefinitions>
+                        <RowDefinition Height="30" />
+                        <RowDefinition Height="*" />
+                    </Grid.RowDefinitions>
+
+                    <Border Grid.Row="0" BorderBrush="{ThemeResource FinderDividerBrush}" BorderThickness="0,0,0,1" Padding="14,0" Background="{ThemeResource FinderToolbarBackground}" RightTapped="OnListHeaderRightTapped">
+                        <Grid x:Name="ListHeaderGrid">
+                            <Grid.ColumnDefinitions>
+                                <ColumnDefinition x:Name="ColNameDef" Width="*" MinWidth="160" />
+                                <ColumnDefinition x:Name="ColModifiedDef" Width="150" />
+                                <ColumnDefinition x:Name="ColCreatedDef" Width="0" />
+                                <ColumnDefinition x:Name="ColSizeDef" Width="96" />
+                                <ColumnDefinition x:Name="ColKindDef" Width="130" />
+                                <ColumnDefinition x:Name="ColTagsDef" Width="0" />
+                            </Grid.ColumnDefinitions>
+                            <Grid Grid.Column="0">
+                                <Button x:Name="HeaderNameBtn" Content="名称" Style="{StaticResource FinderListHeaderButtonStyle}" Margin="0,0,4,0" FontSize="12" FontWeight="SemiBold" Click="OnSortByNameClick" />
+                                <Border Width="1" HorizontalAlignment="Right" Margin="0,4,0,4" Background="{ThemeResource FinderDividerBrush}" IsHitTestVisible="False" />
+                                <Grid x:Name="ColSplitterHost0" Width="8" HorizontalAlignment="Right" Margin="0,4,-4,4" Background="Transparent" Tag="0"
+                                      PointerPressed="OnListColSplitterPressed" PointerMoved="OnListColSplitterMoved" PointerReleased="OnListColSplitterReleased" />
+                            </Grid>
+                            <Grid Grid.Column="1">
+                                <Button x:Name="HeaderModifiedBtn" Content="修改日期" Style="{StaticResource FinderListHeaderButtonStyle}" Margin="0,0,4,0" FontSize="12" FontWeight="SemiBold" Click="OnSortByDateClick" />
+                                <Border Width="1" HorizontalAlignment="Right" Margin="0,4,0,4" Background="{ThemeResource FinderDividerBrush}" IsHitTestVisible="False" />
+                                <Grid x:Name="ColSplitterHost1" Width="8" HorizontalAlignment="Right" Margin="0,4,-4,4" Background="Transparent" Tag="1"
+                                      PointerPressed="OnListColSplitterPressed" PointerMoved="OnListColSplitterMoved" PointerReleased="OnListColSplitterReleased" />
+                            </Grid>
+                            <Grid Grid.Column="2">
+                                <Button x:Name="HeaderCreatedBtn" Content="创建日期" Visibility="Collapsed" Style="{StaticResource FinderListHeaderButtonStyle}" Margin="0,0,4,0" FontSize="12" FontWeight="SemiBold" Click="OnSortByCreatedClick" />
+                                <Border Width="1" HorizontalAlignment="Right" Margin="0,4,0,4" Background="{ThemeResource FinderDividerBrush}" IsHitTestVisible="False" />
+                                <Grid x:Name="ColSplitterHost2" Width="8" HorizontalAlignment="Right" Margin="0,4,-4,4" Background="Transparent" Tag="2"
+                                      PointerPressed="OnListColSplitterPressed" PointerMoved="OnListColSplitterMoved" PointerReleased="OnListColSplitterReleased" />
+                            </Grid>
+                            <Grid Grid.Column="3">
+                                <Button x:Name="HeaderSizeBtn" Content="大小" Style="{StaticResource FinderListHeaderButtonStyle}" Margin="0,0,4,0" FontSize="12" FontWeight="SemiBold" Click="OnSortBySizeClick" />
+                                <Border Width="1" HorizontalAlignment="Right" Margin="0,4,0,4" Background="{ThemeResource FinderDividerBrush}" IsHitTestVisible="False" />
+                                <Grid x:Name="ColSplitterHost3" Width="8" HorizontalAlignment="Right" Margin="0,4,-4,4" Background="Transparent" Tag="3"
+                                      PointerPressed="OnListColSplitterPressed" PointerMoved="OnListColSplitterMoved" PointerReleased="OnListColSplitterReleased" />
+                            </Grid>
+                            <Grid Grid.Column="4">
+                                <Button x:Name="HeaderKindBtn" Content="种类" Style="{StaticResource FinderListHeaderButtonStyle}" Margin="0,0,4,0" FontSize="12" FontWeight="SemiBold" Click="OnSortByKindClick" />
+                                <Border Width="1" HorizontalAlignment="Right" Margin="0,4,0,4" Background="{ThemeResource FinderDividerBrush}" IsHitTestVisible="False" />
+                                <Grid x:Name="ColSplitterHost4" Width="8" HorizontalAlignment="Right" Margin="0,4,-4,4" Background="Transparent" Tag="4"
+                                      PointerPressed="OnListColSplitterPressed" PointerMoved="OnListColSplitterMoved" PointerReleased="OnListColSplitterReleased" />
+                            </Grid>
+                            <Grid Grid.Column="5">
+                                <Button x:Name="HeaderTagsBtn" Content="标签" Visibility="Collapsed" Style="{StaticResource FinderListHeaderButtonStyle}" FontSize="12" FontWeight="SemiBold" Click="OnSortByTagsClick" />
+                            </Grid>
+                        </Grid>
+                    </Border>
+
+                    <ListView x:Name="FileListView"
+                              Grid.Row="1"
+                              Padding="0,4"
+                              SelectionMode="Extended"
+                              IsItemClickEnabled="False"
+                              ItemContainerStyle="{StaticResource FinderListViewItemStyle}"
+                              DoubleTapped="OnItemDoubleTapped"
+                              SelectionChanged="OnViewSelectionChanged"
+                              RightTapped="OnItemRightTapped"
+                              CanDragItems="True"
+                              DragItemsStarting="OnItemsDragStarting"
+                              ContainerContentChanging="OnContainerContentChanging">
+                        <ListView.ItemContainerTransitions>
+                            <TransitionCollection />
+                        </ListView.ItemContainerTransitions>
+                        <ListView.ItemTemplate>
+                            <DataTemplate x:DataType="local:FileItem">
+                                <Grid Height="30" Padding="8,0" Background="Transparent"
+                                      AllowDrop="True"
+                                      DragOver="OnItemDragOver"
+                                      DragLeave="OnItemDragLeave"
+                                      Drop="OnItemDrop">
+                                    <!-- Alternating row stripe -->
+                                    <Border Background="{ThemeResource FinderAlternateRowBg}" CornerRadius="4" Opacity="{x:Bind RowStripeOpacity, Mode=OneWay}" IsHitTestVisible="False" />
+                                    <!-- Drop-target highlight -->
+                                    <Border Background="{ThemeResource FinderDropTargetBg}" CornerRadius="4" Opacity="{x:Bind DropTargetOpacity, Mode=OneWay}" IsHitTestVisible="False" />
+
+                                    <Grid x:Name="ListRowGrid">
+                                        <Grid.ColumnDefinitions>
+                                            <ColumnDefinition Width="*" MinWidth="160" />
+                                            <ColumnDefinition Width="150" />
+                                            <ColumnDefinition Width="0" />
+                                            <ColumnDefinition Width="96" />
+                                            <ColumnDefinition Width="130" />
+                                            <ColumnDefinition Width="0" />
+                                        </Grid.ColumnDefinitions>
+
+                                        <StackPanel Grid.Column="0" Orientation="Horizontal" Spacing="6" VerticalAlignment="Center" Margin="{x:Bind IndentMargin, Mode=OneWay}">
+                                            <!-- Fixed 18px disclosure slot so files and folders at same depth align to the exact pixel -->
+                                            <Grid Width="18" Height="18" VerticalAlignment="Center">
+                                                <Button Width="18" Height="18" Padding="0" Background="Transparent" BorderThickness="0"
+                                                        Visibility="{x:Bind ChevronVisibility, Mode=OneWay}"
+                                                        Click="OnListExpandChevronClick" Tag="{x:Bind FullPath, Mode=OneWay}">
+                                                    <FontIcon Glyph="{x:Bind ChevronGlyph, Mode=OneWay}" FontSize="9" />
+                                                </Button>
+                                            </Grid>
+                                            <Grid Width="18" Height="18">
+                                                <FontIcon Glyph="{x:Bind IconGlyph, Mode=OneWay}" Visibility="{x:Bind FallbackIconVisibility, Mode=OneWay}" FontSize="15" />
+                                                <Image Source="{x:Bind Thumbnail, Mode=OneWay}" Visibility="{x:Bind ThumbnailVisibility, Mode=OneWay}" Stretch="Uniform" />
+                                            </Grid>
+                                            <StackPanel Orientation="Horizontal" VerticalAlignment="Center" Visibility="{x:Bind TagDotVisibility, Mode=OneWay}">
+                                                <Ellipse Width="8" Height="8" Visibility="{x:Bind TagDot1Visibility, Mode=OneWay}" Fill="{x:Bind TagBrush1, Mode=OneWay}" Stroke="#48FFFFFF" StrokeThickness="0.8" />
+                                                <Ellipse Width="8" Height="8" Margin="-3,0,0,0" Visibility="{x:Bind TagDot2Visibility, Mode=OneWay}" Fill="{x:Bind TagBrush2, Mode=OneWay}" Stroke="#48FFFFFF" StrokeThickness="0.8" />
+                                                <Ellipse Width="8" Height="8" Margin="-3,0,0,0" Visibility="{x:Bind TagDot3Visibility, Mode=OneWay}" Fill="{x:Bind TagBrush3, Mode=OneWay}" Stroke="#48FFFFFF" StrokeThickness="0.8" />
+                                            </StackPanel>
+                                            <TextBlock Text="{x:Bind Name, Mode=OneWay}" Visibility="{x:Bind NameLabelVisibility, Mode=OneWay}" FontSize="13" VerticalAlignment="Center" TextTrimming="CharacterEllipsis" />
+                                            <TextBox Text="{x:Bind EditName, Mode=TwoWay, UpdateSourceTrigger=PropertyChanged}"
+                                                     Visibility="{x:Bind RenameBoxVisibility, Mode=OneWay}"
+                                                     MinWidth="140" FontSize="12" Padding="4,1" MinHeight="22"
+                                                     Loaded="OnInlineRenameBoxLoaded"
+                                                     KeyDown="OnInlineRenameKeyDown"
+                                                     LostFocus="OnInlineRenameLostFocus" />
+                                        </StackPanel>
+
+                                        <TextBlock Grid.Column="1" Text="{x:Bind DateModifiedText, Mode=OneWay}" FontSize="12" Opacity="0.78" VerticalAlignment="Center" Margin="6,0,4,0" TextTrimming="CharacterEllipsis" />
+                                        <TextBlock Grid.Column="2" Text="{x:Bind DateCreatedText, Mode=OneWay}" FontSize="12" Opacity="0.78" VerticalAlignment="Center" Margin="6,0,4,0" TextTrimming="CharacterEllipsis" />
+                                        <TextBlock Grid.Column="3" Text="{x:Bind SizeText, Mode=OneWay}" FontSize="12" Opacity="0.78" VerticalAlignment="Center" HorizontalAlignment="Right" Margin="0,0,10,0" />
+                                        <TextBlock Grid.Column="4" Text="{x:Bind Kind, Mode=OneWay}" FontSize="12" Opacity="0.78" VerticalAlignment="Center" Margin="6,0,4,0" TextTrimming="CharacterEllipsis" />
+                                        <TextBlock Grid.Column="5" Text="{x:Bind TagName, Mode=OneWay}" FontSize="12" Opacity="0.78" VerticalAlignment="Center" Margin="6,0,4,0" TextTrimming="CharacterEllipsis" />
+                                    </Grid>
+                                </Grid>
+                            </DataTemplate>
+                        </ListView.ItemTemplate>
+                    </ListView>
+                </Grid>
+
+                <!-- 3. COLUMN VIEW (分栏视图 - Real Shell Icons + System Accent Selection) -->
+                <ScrollViewer x:Name="ColumnViewScroll" Visibility="Collapsed" HorizontalScrollBarVisibility="Auto" VerticalScrollBarVisibility="Disabled">
+                    <StackPanel x:Name="MillerColumnsHost" Orientation="Horizontal" Spacing="0" />
+                </ScrollViewer>
+
+                <!-- 4. GALLERY VIEW (画廊视图 - Clean Borderless macOS Redesign, Hover Filename Tooltip, Clean Inspector) -->
+                <Grid x:Name="GalleryViewContainer" Visibility="Collapsed">
+                    <Grid.RowDefinitions>
+                        <RowDefinition Height="*" />
+                        <RowDefinition Height="96" />
+                    </Grid.RowDefinitions>
+
+                    <Grid Grid.Row="0" Padding="20,14">
+                        <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="*" />
+                            <ColumnDefinition Width="260" />
+                        </Grid.ColumnDefinitions>
+
+                        <!-- Borderless Main Preview Stage -->
+                        <Grid Grid.Column="0" Background="Transparent" Padding="12">
+                            <Image x:Name="GalleryPreviewImage" Stretch="Uniform" HorizontalAlignment="Center" VerticalAlignment="Center" />
+                            <FontIcon x:Name="GalleryFallbackIcon" Glyph="&#xE7C3;" FontSize="84" Foreground="{ThemeResource TextFillColorTertiaryBrush}" HorizontalAlignment="Center" VerticalAlignment="Center" Visibility="Collapsed" />
+                        </Grid>
+
+                        <!-- Clean macOS-style Right Metadata Inspector (no heavy card border, no redundant buttons) -->
+                        <ScrollViewer Grid.Column="1" VerticalScrollBarVisibility="Auto" Padding="16,8,4,8">
+                            <StackPanel Spacing="10">
+                                <TextBlock x:Name="GalleryFileName" FontSize="15" FontWeight="SemiBold" TextWrapping="Wrap" />
+                                <TextBlock x:Name="GalleryKindSize" FontSize="12" Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
+                                <Border Height="1" Background="{ThemeResource FinderDividerBrush}" Margin="0,4" />
+                                <TextBlock x:Name="GalleryInfoHeaderText" Text="信息" FontSize="12" FontWeight="SemiBold" Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
+                                <Grid ColumnSpacing="8" RowSpacing="6">
+                                    <Grid.ColumnDefinitions>
+                                        <ColumnDefinition Width="64" />
+                                        <ColumnDefinition Width="*" />
+                                    </Grid.ColumnDefinitions>
+                                    <Grid.RowDefinitions>
+                                        <RowDefinition Height="Auto" />
+                                        <RowDefinition Height="Auto" />
+                                        <RowDefinition Height="Auto" />
+                                        <RowDefinition Height="Auto" />
+                                    </Grid.RowDefinitions>
+                                    <TextBlock x:Name="GalleryCreatedLabel" Grid.Row="0" Grid.Column="0" Text="创建时间" FontSize="12" Foreground="{ThemeResource TextFillColorTertiaryBrush}" />
+                                    <TextBlock x:Name="GalleryCreatedText" Grid.Row="0" Grid.Column="1" FontSize="12" TextWrapping="Wrap" />
+                                    <TextBlock x:Name="GalleryModifiedLabel" Grid.Row="1" Grid.Column="0" Text="修改时间" FontSize="12" Foreground="{ThemeResource TextFillColorTertiaryBrush}" />
+                                    <TextBlock x:Name="GalleryModifiedText" Grid.Row="1" Grid.Column="1" FontSize="12" TextWrapping="Wrap" />
+                                    <TextBlock x:Name="GalleryTagLabel" Grid.Row="2" Grid.Column="0" Text="标签" FontSize="12" Foreground="{ThemeResource TextFillColorTertiaryBrush}" />
+                                    <TextBlock x:Name="GalleryTagText" Grid.Row="2" Grid.Column="1" FontSize="12" Text="无" />
+                                    <TextBlock x:Name="GalleryLocationLabel" Grid.Row="3" Grid.Column="0" Text="位置" FontSize="12" Foreground="{ThemeResource TextFillColorTertiaryBrush}" />
+                                    <TextBlock x:Name="GalleryPathText" Grid.Row="3" Grid.Column="1" FontSize="12" TextWrapping="Wrap" Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
+                                </Grid>
+                            </StackPanel>
+                        </ScrollViewer>
+                    </Grid>
+
+                    <!-- Clean Bottom Thumbnail Filmstrip (No filenames underneath; hover shows filename tooltip!) -->
+                    <ListView x:Name="GalleryFilmstrip"
+                              Grid.Row="1"
+                              SelectionMode="Single"
+                              SelectionChanged="OnGallerySelectionChanged"
+                              DoubleTapped="OnItemDoubleTapped"
+                              RightTapped="OnItemRightTapped"
+                              ContainerContentChanging="OnContainerContentChanging"
+                              ScrollViewer.HorizontalScrollMode="Enabled"
+                              ScrollViewer.HorizontalScrollBarVisibility="Auto"
+                              ScrollViewer.VerticalScrollMode="Disabled"
+                              BorderBrush="{ThemeResource FinderDividerBrush}"
+                              BorderThickness="0,1,0,0"
+                              Padding="12,8">
+                        <ListView.ItemContainerTransitions>
+                            <TransitionCollection />
+                        </ListView.ItemContainerTransitions>
+                        <ListView.ItemsPanel>
+                            <ItemsPanelTemplate>
+                                <ItemsStackPanel Orientation="Horizontal" />
+                            </ItemsPanelTemplate>
+                        </ListView.ItemsPanel>
+                        <ListView.ItemTemplate>
+                            <DataTemplate x:DataType="local:FileItem">
+                                <Grid Width="68" Height="68" Padding="4" ToolTipService.ToolTip="{x:Bind Name, Mode=OneWay}">
+                                    <FontIcon Glyph="{x:Bind IconGlyph, Mode=OneWay}" Visibility="{x:Bind FallbackIconVisibility, Mode=OneWay}" FontSize="32" Foreground="{ThemeResource AccentTextFillColorPrimaryBrush}" HorizontalAlignment="Center" VerticalAlignment="Center" />
+                                    <Image Source="{x:Bind Thumbnail, Mode=OneWay}" Visibility="{x:Bind ThumbnailVisibility, Mode=OneWay}" Stretch="Uniform" />
+                                </Grid>
+                            </DataTemplate>
+                        </ListView.ItemTemplate>
+                    </ListView>
+                </Grid>
+
+                <!-- Rubber-Band Marquee Selection Overlay -->
+                <Canvas x:Name="MarqueeCanvas" IsHitTestVisible="False">
+                    <Rectangle x:Name="MarqueeRect"
+                               Visibility="Collapsed"
+                               Fill="{ThemeResource FinderMarqueeFill}"
+                               Stroke="{ThemeResource FinderMarqueeStroke}"
+                               StrokeThickness="1"
+                               RadiusX="2"
+                               RadiusY="2" />
+                </Canvas>
+
+                <!-- Non-clipped Floating Inline Rename Overlay for Icon View (1-3 lines + internal vertical scroll, NO clear button) -->
+                <Canvas x:Name="InlineRenameOverlayCanvas" Visibility="Collapsed" Background="Transparent" Canvas.ZIndex="60">
+                    <TextBox x:Name="InlineRenameOverlayBox"
+                             Style="{StaticResource FinderInlineRenameTextBoxStyle}"
+                             Width="104"
+                             MinHeight="24"
+                             MaxHeight="58"
+                             Padding="5,2,5,2"
+                             FontSize="12"
+                             VerticalAlignment="Top"
+                             VerticalContentAlignment="Top"
+                             TextWrapping="Wrap"
+                             AcceptsReturn="False"
+                             TextAlignment="Center"
+                             ScrollViewer.VerticalScrollMode="Enabled"
+                             ScrollViewer.VerticalScrollBarVisibility="Hidden"
+                             TextChanged="OnInlineRenameTextChanged"
+                             PreviewKeyDown="OnInlineRenameKeyDown"
+                             LostFocus="OnInlineRenameLostFocus" />
+                </Canvas>
+
+                <!-- Empty State Overlay -->
+                <TextBlock x:Name="EmptyFolderHint" Text="" Visibility="Collapsed" HorizontalAlignment="Center" VerticalAlignment="Center" FontSize="14" Foreground="{ThemeResource TextFillColorTertiaryBrush}" />
+            </Grid>
+
+            <!-- OPTIONAL BOTTOM PATH BAR (Hidden by default) -->
+            <Border x:Name="PathBarBorder" Grid.Row="4" Visibility="Collapsed" Background="{ThemeResource FinderToolbarBackground}" BorderBrush="{ThemeResource FinderDividerBrush}" BorderThickness="0,1,0,0" Padding="12,3">
+                <ScrollViewer HorizontalScrollBarVisibility="Hidden" VerticalScrollBarVisibility="Disabled">
+                    <StackPanel x:Name="PathBarPanel" Orientation="Horizontal" Spacing="2" />
+                </ScrollViewer>
+            </Border>
+        </Grid>
+
+        <!-- ==================== RESIZABLE SIDEBAR SPLITTER (8px host filled with ResizeGrip SizeWestEast cursor) ==================== -->
+        <Grid x:Name="SidebarSplitter"
+              Grid.Column="1"
+              Width="8"
+              HorizontalAlignment="Left"
+              Margin="-4,0,0,0"
+              Background="Transparent"
+              PointerPressed="OnSplitterPointerPressed"
+              PointerMoved="OnSplitterPointerMoved"
+              PointerReleased="OnSplitterPointerReleased"
+              PointerCaptureLost="OnSplitterPointerCaptureLost"
+              PointerCanceled="OnSplitterPointerCaptureLost" />
+
+        <!-- ==================== macOS Finder "前往文件夹" (Ctrl+Shift+G) Floating Sheet ==================== -->
+        <Grid x:Name="GoToFolderBackdrop"
+              Grid.ColumnSpan="2"
+              Visibility="Collapsed"
+              Background="#24000000"
+              Canvas.ZIndex="90"
+              PointerPressed="OnGoToFolderBackdropPressed">
+            <Border x:Name="GoToFolderCard"
+                    Width="460"
+                    HorizontalAlignment="Center"
+                    VerticalAlignment="Top"
+                    Margin="0,56,0,0"
+                    CornerRadius="12"
+                    Background="{ThemeResource SolidBackgroundFillColorBaseBrush}"
+                    BorderBrush="{ThemeResource CardStrokeColorDefaultBrush}"
+                    BorderThickness="1"
+                    Padding="12,12,12,12"
+                    PointerPressed="OnGoToFolderCardPressed">
+                <StackPanel Spacing="6">
+                    <TextBox x:Name="GoToFolderInput"
+                             PlaceholderText="前往文件夹..."
+                             FontSize="13.5"
+                             CornerRadius="6"
+                             TextChanged="OnGoToFolderTextChanged"
+                             PreviewKeyDown="OnGoToFolderKeyDown" />
+                    <TextBlock x:Name="GoToFolderErrorText"
+                               Text="找不到该文件夹"
+                               FontSize="11.5"
+                               Foreground="#E53935"
+                               Margin="2,0,0,0"
+                               Visibility="Collapsed" />
+                    <ListView x:Name="GoToFolderList"
+                              MaxHeight="256"
+                              SelectionMode="Single"
+                              IsItemClickEnabled="True"
+                              ItemClick="OnGoToFolderSuggestionClick"
+                              Padding="0"
+                              Margin="0,2,0,0" />
+                </StackPanel>
+            </Border>
+        </Grid>
+    </Grid>
+</Window>

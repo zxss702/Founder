@@ -1,0 +1,228 @@
+<?xml version="1.0" encoding="utf-8"?>
+<Window
+    x:Class="Founder.GetInfoWindow"
+    xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+    xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+    Title="简介">
+    <Grid x:Name="RootGrid" Background="Transparent">
+        <Grid.RowDefinitions>
+            <RowDefinition Height="34" />
+            <RowDefinition Height="*" />
+        </Grid.RowDefinitions>
+
+        <!-- Clean compact title bar -->
+        <Grid x:Name="InfoTitleBar" Grid.Row="0" Background="Transparent" Padding="14,0,110,0">
+            <TextBlock x:Name="WindowTitleText" Text="简介" FontSize="12" FontWeight="SemiBold"
+                       VerticalAlignment="Center" TextTrimming="CharacterEllipsis" />
+        </Grid>
+
+        <ScrollViewer x:Name="InfoScrollViewer" Grid.Row="1" VerticalScrollBarVisibility="Auto" Padding="0">
+            <StackPanel x:Name="InfoContentStack" Spacing="0" Padding="16,4,16,14">
+                <!-- 1. Top Header: 36px icon + name & size + modified date -->
+                <Grid ColumnSpacing="10" Margin="0,4,0,10">
+                    <Grid.ColumnDefinitions>
+                        <ColumnDefinition Width="38" />
+                        <ColumnDefinition Width="*" />
+                    </Grid.ColumnDefinitions>
+                    <Image x:Name="ItemIcon" Grid.Column="0" Width="36" Height="36" Stretch="Uniform" VerticalAlignment="Center" />
+                    <StackPanel Grid.Column="1" VerticalAlignment="Center" Spacing="2">
+                        <Grid ColumnSpacing="8">
+                            <Grid.ColumnDefinitions>
+                                <ColumnDefinition Width="*" />
+                                <ColumnDefinition Width="Auto" />
+                            </Grid.ColumnDefinitions>
+                            <TextBlock x:Name="ItemNameText" Grid.Column="0" FontSize="13" FontWeight="SemiBold"
+                                       TextTrimming="CharacterEllipsis" />
+                            <TextBlock x:Name="ItemSizeHeader" Grid.Column="1" FontSize="12" FontWeight="SemiBold"
+                                       HorizontalAlignment="Right" />
+                        </Grid>
+                        <TextBlock x:Name="ItemModifiedHeader" FontSize="11"
+                                   Foreground="{ThemeResource TextFillColorSecondaryBrush}"
+                                   TextTrimming="CharacterEllipsis" />
+                    </StackPanel>
+                </Grid>
+
+                <!-- 2. Authentic macOS Multi-Tag Pill Editor -->
+                <Border x:Name="TagEditorBorder"
+                        CornerRadius="6"
+                        BorderThickness="1"
+                        BorderBrush="{ThemeResource ControlStrokeColorDefaultBrush}"
+                        Background="{ThemeResource ControlFillColorDefaultBrush}"
+                        Padding="6,5"
+                        Margin="0,0,0,10">
+                    <StackPanel Spacing="5">
+                        <StackPanel x:Name="TagPillsPanel" Spacing="4" Visibility="Collapsed" />
+                        <Grid ColumnSpacing="4">
+                            <Grid.ColumnDefinitions>
+                                <ColumnDefinition Width="*" />
+                                <ColumnDefinition Width="Auto" />
+                            </Grid.ColumnDefinitions>
+                            <TextBox x:Name="AddTagInput"
+                                     Grid.Column="0"
+                                     PlaceholderText="添加标签..."
+                                     FontSize="12"
+                                     MinHeight="26"
+                                     Padding="6,3,6,3"
+                                     BorderThickness="0"
+                                     Background="Transparent"
+                                     KeyDown="OnAddTagInputKeyDown" />
+                            <Button x:Name="AddTagPickerBtn"
+                                    Grid.Column="1"
+                                    Width="26"
+                                    Height="26"
+                                    Padding="0"
+                                    CornerRadius="4"
+                                    Background="Transparent"
+                                    BorderThickness="0"
+                                    ToolTipService.ToolTip="选择标签">
+                                <FontIcon Glyph="&#xE70D;" FontSize="10" />
+                                <Button.Flyout>
+                                    <MenuFlyout x:Name="TagPickerFlyout" Opening="OnTagPickerFlyoutOpening" />
+                                </Button.Flyout>
+                            </Button>
+                        </Grid>
+                    </StackPanel>
+                </Border>
+
+                <!-- Hairline -->
+                <Border Height="1" Background="{ThemeResource FinderDividerBrush}" />
+
+                <!-- 3. 通用： -->
+                <Button x:Name="SecGeneralBtn" HorizontalAlignment="Stretch" HorizontalContentAlignment="Left"
+                        Background="Transparent" BorderThickness="0" Padding="0,8,0,6" Click="OnToggleSectionClick">
+                    <StackPanel Orientation="Horizontal" Spacing="6">
+                        <FontIcon x:Name="SecGeneralChevron" Glyph="&#xE70D;" FontSize="10" VerticalAlignment="Center" />
+                        <TextBlock x:Name="LblGeneralHeader" Text="通用：" FontSize="12" FontWeight="SemiBold" VerticalAlignment="Center" />
+                    </StackPanel>
+                </Button>
+                <StackPanel x:Name="SecGeneralBody" Spacing="6" Margin="0,0,0,10">
+                    <Grid ColumnSpacing="8" RowSpacing="5">
+                        <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="72" />
+                            <ColumnDefinition Width="*" />
+                        </Grid.ColumnDefinitions>
+                        <Grid.RowDefinitions>
+                            <RowDefinition Height="Auto" />
+                            <RowDefinition Height="Auto" />
+                            <RowDefinition Height="Auto" />
+                            <RowDefinition Height="Auto" />
+                            <RowDefinition Height="Auto" />
+                        </Grid.RowDefinitions>
+                        <TextBlock x:Name="LblKind" Grid.Row="0" Grid.Column="0" Text="种类：" HorizontalAlignment="Right" FontSize="12" Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
+                        <TextBlock x:Name="KindText" Grid.Row="0" Grid.Column="1" FontSize="12" TextWrapping="Wrap" />
+
+                        <TextBlock x:Name="LblSize" Grid.Row="1" Grid.Column="0" Text="大小：" HorizontalAlignment="Right" FontSize="12" Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
+                        <TextBlock x:Name="SizeText" Grid.Row="1" Grid.Column="1" FontSize="12" TextWrapping="Wrap" />
+
+                        <TextBlock x:Name="LblWhere" Grid.Row="2" Grid.Column="0" Text="位置：" HorizontalAlignment="Right" FontSize="12" Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
+                        <TextBlock x:Name="PathText" Grid.Row="2" Grid.Column="1" FontSize="12" TextWrapping="Wrap" IsTextSelectionEnabled="True" />
+
+                        <TextBlock x:Name="LblCreated" Grid.Row="3" Grid.Column="0" Text="创建时间：" HorizontalAlignment="Right" FontSize="12" Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
+                        <TextBlock x:Name="CreatedText" Grid.Row="3" Grid.Column="1" FontSize="12" TextWrapping="Wrap" />
+
+                        <TextBlock x:Name="LblModified" Grid.Row="4" Grid.Column="0" Text="修改时间：" HorizontalAlignment="Right" FontSize="12" Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
+                        <TextBlock x:Name="ModifiedText" Grid.Row="4" Grid.Column="1" FontSize="12" TextWrapping="Wrap" />
+                    </Grid>
+                    <StackPanel Orientation="Horizontal" Spacing="16" Margin="80,2,0,0">
+                        <CheckBox x:Name="ReadOnlyCheck" Content="只读" FontSize="12" MinWidth="0" Click="OnAttributesCheckClick" />
+                        <CheckBox x:Name="HiddenAttrCheck" Content="隐藏" FontSize="12" MinWidth="0" Click="OnAttributesCheckClick" />
+                    </StackPanel>
+                </StackPanel>
+
+                <Border Height="1" Background="{ThemeResource FinderDividerBrush}" />
+
+                <!-- 4. 更多信息： -->
+                <Button x:Name="SecMoreBtn" HorizontalAlignment="Stretch" HorizontalContentAlignment="Left"
+                        Background="Transparent" BorderThickness="0" Padding="0,8,0,6" Click="OnToggleSectionClick">
+                    <StackPanel Orientation="Horizontal" Spacing="6">
+                        <FontIcon x:Name="SecMoreChevron" Glyph="&#xE70D;" FontSize="10" VerticalAlignment="Center" />
+                        <TextBlock x:Name="LblMoreInfoHeader" Text="更多信息：" FontSize="12" FontWeight="SemiBold" VerticalAlignment="Center" />
+                    </StackPanel>
+                </Button>
+                <Grid x:Name="SecMoreBody" ColumnSpacing="8" RowSpacing="5" Margin="0,0,0,10">
+                    <Grid.ColumnDefinitions>
+                        <ColumnDefinition Width="72" />
+                        <ColumnDefinition Width="*" />
+                    </Grid.ColumnDefinitions>
+                    <Grid.RowDefinitions>
+                        <RowDefinition Height="Auto" />
+                        <RowDefinition Height="Auto" />
+                    </Grid.RowDefinitions>
+                    <TextBlock x:Name="LblLastOpened" Grid.Row="0" Grid.Column="0" Text="上次打开：" HorizontalAlignment="Right" FontSize="12" Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
+                    <TextBlock x:Name="AccessedText" Grid.Row="0" Grid.Column="1" FontSize="12" TextWrapping="Wrap" />
+
+                    <TextBlock x:Name="DimensionsLabel" Grid.Row="1" Grid.Column="0" Text="尺寸：" HorizontalAlignment="Right" FontSize="12" Foreground="{ThemeResource TextFillColorSecondaryBrush}" Visibility="Collapsed" />
+                    <TextBlock x:Name="DimensionsText" Grid.Row="1" Grid.Column="1" FontSize="12" Visibility="Collapsed" />
+                </Grid>
+
+                <Border Height="1" Background="{ThemeResource FinderDividerBrush}" />
+
+                <!-- 5. 名称与扩展名： -->
+                <Button x:Name="SecNameBtn" HorizontalAlignment="Stretch" HorizontalContentAlignment="Left"
+                        Background="Transparent" BorderThickness="0" Padding="0,8,0,6" Click="OnToggleSectionClick">
+                    <StackPanel Orientation="Horizontal" Spacing="6">
+                        <FontIcon x:Name="SecNameChevron" Glyph="&#xE70D;" FontSize="10" VerticalAlignment="Center" />
+                        <TextBlock x:Name="LblNameExtHeader" Text="名称与扩展名：" FontSize="12" FontWeight="SemiBold" VerticalAlignment="Center" />
+                    </StackPanel>
+                </Button>
+                <StackPanel x:Name="SecNameBody" Spacing="6" Margin="0,0,0,10">
+                    <TextBox x:Name="NameEditBox" KeyDown="OnNameEditKeyDown" LostFocus="OnNameEditLostFocus" FontSize="12" />
+                    <CheckBox x:Name="HideExtCheck" Content="隐藏扩展名" IsEnabled="False" FontSize="12" />
+                </StackPanel>
+
+                <!-- 5b. 打开方式： (1:1 macOS Finder, visible for files, Collapsed for folders/virtual) -->
+                <StackPanel x:Name="SecOpenWithContainer" Visibility="Collapsed" Spacing="0">
+                    <Border Height="1" Background="{ThemeResource FinderDividerBrush}" />
+                    <Button x:Name="SecOpenWithBtn" HorizontalAlignment="Stretch" HorizontalContentAlignment="Left"
+                            Background="Transparent" BorderThickness="0" Padding="0,8,0,6" Click="OnToggleSectionClick">
+                        <StackPanel Orientation="Horizontal" Spacing="6">
+                            <FontIcon x:Name="SecOpenWithChevron" Glyph="&#xE70D;" FontSize="10" VerticalAlignment="Center" />
+                            <TextBlock x:Name="LblOpenWithHeader" Text="打开方式：" FontSize="12" FontWeight="SemiBold" VerticalAlignment="Center" />
+                        </StackPanel>
+                    </Button>
+                    <StackPanel x:Name="SecOpenWithBody" Spacing="6" Margin="0,0,0,10">
+                        <ComboBox x:Name="OpenWithCombo"
+                                  HorizontalAlignment="Stretch"
+                                  FontSize="12"
+                                  SelectionChanged="OnOpenWithComboChanged" />
+                        <TextBlock x:Name="LblOpenWithHint" Text="使用此应用程序打开所有这种类型的文稿。"
+                                   FontSize="11"
+                                   Foreground="{ThemeResource TextFillColorSecondaryBrush}"
+                                   TextWrapping="Wrap" />
+                        <Button x:Name="ChangeAllOpenWithBtn"
+                                Content="全部更改..."
+                                HorizontalAlignment="Stretch"
+                                CornerRadius="5"
+                                FontSize="12"
+                                Click="OnChangeAllOpenWithClick" />
+                    </StackPanel>
+                </StackPanel>
+
+                <Border Height="1" Background="{ThemeResource FinderDividerBrush}" />
+
+                <!-- 6. 预览： -->
+                <Button x:Name="SecPreviewBtn" HorizontalAlignment="Stretch" HorizontalContentAlignment="Left"
+                        Background="Transparent" BorderThickness="0" Padding="0,8,0,6" Click="OnToggleSectionClick">
+                    <StackPanel Orientation="Horizontal" Spacing="6">
+                        <FontIcon x:Name="SecPreviewChevron" Glyph="&#xE70D;" FontSize="10" VerticalAlignment="Center" />
+                        <TextBlock x:Name="LblPreviewHeader" Text="预览：" FontSize="12" FontWeight="SemiBold" VerticalAlignment="Center" />
+                    </StackPanel>
+                </Button>
+                <Grid x:Name="SecPreviewBody" Margin="0,4,0,12" HorizontalAlignment="Stretch">
+                    <Image x:Name="LargePreviewImage" MaxWidth="220" MaxHeight="196" Stretch="Uniform" HorizontalAlignment="Center" />
+                </Grid>
+
+                <Border Height="1" Background="{ThemeResource FinderDividerBrush}" />
+
+                <!-- 7. Full-width bottom button -> Native Windows System Properties -->
+                <Button x:Name="SystemPropertiesBtn"
+                        Content="打开系统属性"
+                        HorizontalAlignment="Stretch"
+                        Margin="0,12,0,4"
+                        CornerRadius="5"
+                        FontSize="12"
+                        Click="OnNativePropertiesClick" />
+            </StackPanel>
+        </ScrollViewer>
+    </Grid>
+</Window>

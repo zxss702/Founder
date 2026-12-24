@@ -1,0 +1,8 @@
+namespace Founder
+{
+    [default_interface]
+    runtimeclass GetInfoWindow : Microsoft.UI.Xaml.Window
+    {
+        GetInfoWindow();
+    }
+}

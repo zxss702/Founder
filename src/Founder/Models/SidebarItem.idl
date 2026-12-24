@@ -1,0 +1,19 @@
+namespace Founder
+{
+    [bindable]
+    [default_interface]
+    runtimeclass SidebarItem
+    {
+        SidebarItem();
+        String Title { get; set; };
+        String Path { get; set; };
+        String IconGlyph { get; set; };
+        String Section { get; set; };
+        String TagColorHex { get; set; };
+        Boolean IsTag { get; set; };
+        Boolean IsPinned { get; set; };
+        String Subtitle { get; set; };
+        Boolean CanEject { get; set; };
+        Microsoft.UI.Xaml.Visibility EjectVisibility { get; };
+    }
+}

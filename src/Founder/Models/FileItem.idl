@@ -1,0 +1,63 @@
+namespace Founder
+{
+    [bindable]
+    [default_interface]
+    runtimeclass FileItem : Microsoft.UI.Xaml.Data.INotifyPropertyChanged
+    {
+        FileItem();
+        String Name { get; set; };
+        String DisplayName { get; };
+        String FullPath { get; set; };
+        String Kind { get; set; };
+        String SizeText { get; set; };
+        String DateModifiedText { get; set; };
+        String DateCreatedText { get; set; };
+        String Extension { get; set; };
+        Boolean IsDirectory { get; set; };
+        Boolean IsHidden { get; set; };
+        UInt64 SizeBytes { get; set; };
+        Int64 ModifiedTicks { get; set; };
+        String IconGlyph { get; set; };
+        String TagName { get; set; };
+        String TagColorHex { get; set; };
+        UInt32 TagTintArgb { get; set; };
+        Boolean HasTag { get; set; };
+        Microsoft.UI.Xaml.Visibility TagDotVisibility { get; };
+        Microsoft.UI.Xaml.Media.Brush TagBrush { get; set; };
+        Microsoft.UI.Xaml.Visibility TagDot1Visibility { get; };
+        Microsoft.UI.Xaml.Visibility TagDot2Visibility { get; };
+        Microsoft.UI.Xaml.Visibility TagDot3Visibility { get; };
+        Microsoft.UI.Xaml.Media.Brush TagBrush1 { get; set; };
+        Microsoft.UI.Xaml.Media.Brush TagBrush2 { get; set; };
+        Microsoft.UI.Xaml.Media.Brush TagBrush3 { get; set; };
+        Microsoft.UI.Xaml.Media.ImageSource Thumbnail { get; set; };
+        Boolean HasThumbnail { get; };
+        Boolean ThumbnailFailed { get; set; };
+        Microsoft.UI.Xaml.Visibility ThumbnailVisibility { get; };
+        Microsoft.UI.Xaml.Visibility FallbackIconVisibility { get; };
+        Boolean IsSelected { get; set; };
+        Double IconSelectionOpacity { get; };
+        Double LabelSelectionOpacity { get; };
+        Microsoft.UI.Xaml.Visibility SelectedVisibility { get; };
+        Microsoft.UI.Xaml.Visibility UnselectedVisibility { get; };
+
+        // In-place inline rename
+        Boolean IsRenaming { get; set; };
+        String EditName { get; set; };
+        Microsoft.UI.Xaml.Visibility RenameBoxVisibility { get; };
+        Microsoft.UI.Xaml.Visibility NameLabelVisibility { get; };
+
+        // Drop-target folder highlight
+        Boolean IsDropTarget { get; set; };
+        Double DropTargetOpacity { get; };
+
+        // List View expandable folder tree & alternating striping
+        Boolean IsExpanded { get; set; };
+        String ChevronGlyph { get; };
+        Microsoft.UI.Xaml.Visibility ChevronVisibility { get; };
+        Int32 Depth { get; set; };
+        Microsoft.UI.Xaml.Thickness IndentMargin { get; };
+        Boolean IsAlternateRow { get; set; };
+        Double RowStripeOpacity { get; };
+    }
+}

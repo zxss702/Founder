@@ -1,0 +1,70 @@
+<?xml version="1.0" encoding="utf-8"?>
+<Project ToolsVersion="4.0" xmlns="http://schemas.microsoft.com/developer/msbuild/2003">
+  <ItemGroup>
+    <Filter Include="Assets" />
+    <Filter Include="Controls" />
+    <Filter Include="Models" />
+    <Filter Include="Views" />
+    <Filter Include="Services" />
+  </ItemGroup>
+  <ItemGroup>
+    <ResourceCompile Include="Assets\Founder.rc">
+      <Filter>Assets</Filter>
+    </ResourceCompile>
+  </ItemGroup>
+  <ItemGroup>
+    <Page Include="Views\MainWindow.xaml"><Filter>Views</Filter></Page>
+    <Page Include="Views\SettingsWindow.xaml"><Filter>Views</Filter></Page>
+    <Page Include="Views\GetInfoWindow.xaml"><Filter>Views</Filter></Page>
+    <Page Include="Views\QuickLookWindow.xaml"><Filter>Views</Filter></Page>
+  </ItemGroup>
+  <ItemGroup>
+    <Midl Include="Models\FileItem.idl"><Filter>Models</Filter></Midl>
+    <Midl Include="Models\SidebarItem.idl"><Filter>Models</Filter></Midl>
+    <Midl Include="Controls\ResizeGrip.idl"><Filter>Controls</Filter></Midl>
+    <Midl Include="Views\MainWindow.idl"><Filter>Views</Filter></Midl>
+    <Midl Include="Views\SettingsWindow.idl"><Filter>Views</Filter></Midl>
+    <Midl Include="Views\GetInfoWindow.idl"><Filter>Views</Filter></Midl>
+    <Midl Include="Views\QuickLookWindow.idl"><Filter>Views</Filter></Midl>
+  </ItemGroup>
+  <ItemGroup>
+    <ClInclude Include="Controls\ResizeGrip.h"><Filter>Controls</Filter></ClInclude>
+    <ClInclude Include="Models\FileItem.h"><Filter>Models</Filter></ClInclude>
+    <ClInclude Include="Models\SidebarItem.h"><Filter>Models</Filter></ClInclude>
+    <ClInclude Include="Views\MainWindow.xaml.h"><Filter>Views</Filter></ClInclude>
+    <ClInclude Include="Views\SettingsWindow.xaml.h"><Filter>Views</Filter></ClInclude>
+    <ClInclude Include="Views\GetInfoWindow.xaml.h"><Filter>Views</Filter></ClInclude>
+    <ClInclude Include="Services\FileSystemService.h"><Filter>Services</Filter></ClInclude>
+    <ClInclude Include="Services\FluentMotion.h"><Filter>Services</Filter></ClInclude>
+    <ClInclude Include="Services\PreviewHost.h"><Filter>Services</Filter></ClInclude>
+    <ClInclude Include="Views\QuickLookWindow.xaml.h"><Filter>Views</Filter></ClInclude>
+    <ClInclude Include="Services\I18n.h"><Filter>Services</Filter></ClInclude>
+    <ClInclude Include="Services\SettingsStore.h"><Filter>Services</Filter></ClInclude>
+    <ClInclude Include="Services\SystemIntegration.h"><Filter>Services</Filter></ClInclude>
+    <ClInclude Include="Services\ThumbnailCache.h"><Filter>Services</Filter></ClInclude>
+    <ClInclude Include="Services\UndoManager.h"><Filter>Services</Filter></ClInclude>
+    <ClInclude Include="Services\Win11ContextMenuService.h"><Filter>Services</Filter></ClInclude>
+    <ClInclude Include="Services\OfficePreviewParser.h"><Filter>Services</Filter></ClInclude>
+    <ClInclude Include="Services\WindowManager.h"><Filter>Services</Filter></ClInclude>
+  </ItemGroup>
+  <ItemGroup>
+    <ClCompile Include="Controls\ResizeGrip.cpp"><Filter>Controls</Filter></ClCompile>
+    <ClCompile Include="Models\FileItem.cpp"><Filter>Models</Filter></ClCompile>
+    <ClCompile Include="Models\SidebarItem.cpp"><Filter>Models</Filter></ClCompile>
+    <ClCompile Include="Views\MainWindow.xaml.cpp"><Filter>Views</Filter></ClCompile>
+    <ClCompile Include="Views\SettingsWindow.xaml.cpp"><Filter>Views</Filter></ClCompile>
+    <ClCompile Include="Views\GetInfoWindow.xaml.cpp"><Filter>Views</Filter></ClCompile>
+    <ClCompile Include="Services\FileSystemService.cpp"><Filter>Services</Filter></ClCompile>
+    <ClCompile Include="Services\FluentMotion.cpp"><Filter>Services</Filter></ClCompile>
+    <ClCompile Include="Services\PreviewHost.cpp"><Filter>Services</Filter></ClCompile>
+    <ClCompile Include="Views\QuickLookWindow.xaml.cpp"><Filter>Views</Filter></ClCompile>
+    <ClCompile Include="Services\I18n.cpp"><Filter>Services</Filter></ClCompile>
+    <ClCompile Include="Services\SettingsStore.cpp"><Filter>Services</Filter></ClCompile>
+    <ClCompile Include="Services\SystemIntegration.cpp"><Filter>Services</Filter></ClCompile>
+    <ClCompile Include="Services\ThumbnailCache.cpp"><Filter>Services</Filter></ClCompile>
+    <ClCompile Include="Services\UndoManager.cpp"><Filter>Services</Filter></ClCompile>
+    <ClCompile Include="Services\Win11ContextMenuService.cpp"><Filter>Services</Filter></ClCompile>
+    <ClCompile Include="Services\OfficePreviewParser.cpp"><Filter>Services</Filter></ClCompile>
+    <ClCompile Include="Services\WindowManager.cpp"><Filter>Services</Filter></ClCompile>
+  </ItemGroup>
+</Project>

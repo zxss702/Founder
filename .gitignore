@@ -1,0 +1,22 @@
+# Build outputs
+build/
+bin/
+obj/
+x64/
+x86/
+ARM64/
+Generated Files/
+
+# Visual Studio / NuGet
+.vs/
+packages/
+*.user
+*.suo
+*.sln.docstates
+*.db
+*.opendb
+*.VC.db
+
+# Release & MSIX packaging outputs
+Founder-*.zip
+.build/

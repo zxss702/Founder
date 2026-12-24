@@ -1,0 +1,8 @@
+namespace Founder
+{
+    [default_interface]
+    runtimeclass QuickLookWindow : Microsoft.UI.Xaml.Window
+    {
+        QuickLookWindow();
+    }
+}
