@@ -278,6 +278,7 @@
                                 <MenuFlyoutItem x:Name="MoreRedoItem" Text="重做" IsEnabled="False" Click="OnRedoClick" />
                                 <MenuFlyoutSeparator />
                                 <MenuFlyoutItem x:Name="MoreNewFolderItem" Text="新建文件夹" Click="OnNewFolderClick" />
+                                <MenuFlyoutItem x:Name="MoreExtractAllItem" Text="全部解压缩..." Visibility="Collapsed" Click="OnExtractAllCurrentZipClick" />
                                 <MenuFlyoutItem x:Name="MoreNewWindowItem" Text="新建窗口" Click="OnNewWindowClick" />
                                 <MenuFlyoutItem x:Name="MoreGoToFolderItem" Text="前往文件夹..." Click="OnGoToFolderClick" />
                                 <MenuFlyoutSeparator />
@@ -335,6 +336,14 @@
                 <Grid>
                     <TextBlock x:Name="RecycleBinBannerText" Text="回收站中的项目可以右键&quot;放回原处&quot;或清倒。" FontSize="12" Foreground="{ThemeResource TextFillColorSecondaryBrush}" VerticalAlignment="Center" />
                     <Button x:Name="EmptyRecycleBinBtn" Content="清倒回收站" HorizontalAlignment="Right" Padding="12,4" CornerRadius="5" Click="OnEmptyRecycleBinClick" />
+                </Grid>
+            </Border>
+
+            <!-- ZIP ARCHIVE BANNER (Only visible when browsing inside a .zip archive) -->
+            <Border x:Name="ZipArchiveBanner" Grid.Row="2" Visibility="Collapsed" Background="{ThemeResource FinderToolbarBackground}" BorderBrush="{ThemeResource FinderDividerBrush}" BorderThickness="0,1,0,1" Padding="14,6">
+                <Grid>
+                    <TextBlock x:Name="ZipArchiveBannerText" Text="正在浏览压缩的文件夹。" FontSize="12" Foreground="{ThemeResource TextFillColorSecondaryBrush}" VerticalAlignment="Center" />
+                    <Button x:Name="ExtractAllBannerBtn" Content="全部解压缩..." HorizontalAlignment="Right" Padding="12,4" CornerRadius="5" Click="OnExtractAllCurrentZipClick" />
                 </Grid>
             </Border>
 

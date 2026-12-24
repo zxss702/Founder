@@ -49,6 +49,7 @@ namespace winrt::Founder::implementation
         void OnListColSplitterReleased(winrt::Windows::Foundation::IInspectable const&, winrt::Microsoft::UI::Xaml::Input::PointerRoutedEventArgs const&);
         void OnCopyPathClick(winrt::Windows::Foundation::IInspectable const&, winrt::Microsoft::UI::Xaml::RoutedEventArgs const&);
         void OnNewFolderClick(winrt::Windows::Foundation::IInspectable const&, winrt::Microsoft::UI::Xaml::RoutedEventArgs const&);
+        void OnExtractAllCurrentZipClick(winrt::Windows::Foundation::IInspectable const&, winrt::Microsoft::UI::Xaml::RoutedEventArgs const&);
         void OnNewTabClick(winrt::Windows::Foundation::IInspectable const&, winrt::Microsoft::UI::Xaml::RoutedEventArgs const&);
         void OnNewWindowClick(winrt::Windows::Foundation::IInspectable const&, winrt::Microsoft::UI::Xaml::RoutedEventArgs const&);
         void OnQuickLookClick(winrt::Windows::Foundation::IInspectable const&, winrt::Microsoft::UI::Xaml::RoutedEventArgs const&);
@@ -206,6 +207,11 @@ namespace winrt::Founder::implementation
         void RefreshGoToFolderSuggestions(std::wstring const& rawInput);
         void CommitGoToFolder(std::wstring const& rawInput);
         void CompressItemsAsync(std::vector<std::wstring> paths, std::wstring parentDir);
+        void OpenPathFromUI(std::wstring const& path, bool isDirectory);
+        void OpenZipEntryAsync(std::wstring const& zipVirtualPath);
+        void ShowZipExecutablePrompt(std::wstring const& zipVirtualPath);
+        void ShowExtractAllDialog(std::wstring const& zipFilePath);
+        void ExtractZipAsync(std::wstring zipFilePath, std::wstring destDir, bool showWhenComplete);
         void EnsureMarqueeAutoScrollTimer();
         void OnMarqueeAutoScrollTick();
         bool DiffItemsInPlace(std::vector<::FounderCore::FileEntry> const& entries, std::wstring const& selectFile, bool& outChanged);

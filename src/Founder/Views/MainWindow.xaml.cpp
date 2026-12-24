@@ -15,6 +15,7 @@
 #include "ThumbnailCache.h"
 #include "Win11ContextMenuService.h"
 #include "FluentMotion.h"
+#include "ZipService.h"
 
 using namespace winrt;
 using namespace Microsoft::UI::Xaml;
@@ -63,6 +64,7 @@ namespace winrt::Founder::implementation
             if (path == L"RECENTS") return ::FounderCore::I18n::Tr(L"最近使用", L"Recents");
             if (path == L"APPS") return ::FounderCore::I18n::Tr(L"应用程序", L"Applications");
             if (path.rfind(L"TAG:", 0) == 0) return ::FounderCore::I18n::Tr(L"标签: ", L"Tag: ") + path.substr(4);
+            if (::FounderCore::ZipService::IsZipVirtualPath(path)) return ::FounderCore::ZipService::GetDisplayName(path);
             std::wstring loc = ::FounderCore::FileSystemService::GetLocalizedFolderName(path);
             if (!loc.empty()) return loc;
             std::filesystem::path p(path);
@@ -671,7 +673,11 @@ namespace winrt::Founder::implementation
 
         auto title = FolderDisplayName(path);
         CurrentFolderTitle().Text(title);
+        bool isZipPath = ::FounderCore::ZipService::IsZipVirtualPath(path);
         RecycleBinBanner().Visibility(path == L"founder://recyclebin" ? Visibility::Visible : Visibility::Collapsed);
+        ZipArchiveBanner().Visibility(isZipPath ? Visibility::Visible : Visibility::Collapsed);
+        MoreExtractAllItem().Visibility(isZipPath ? Visibility::Visible : Visibility::Collapsed);
+        MoreNewFolderItem().IsEnabled(!isZipPath && path != L"founder://recyclebin" && path != L"THIS_PC");
         Title(title + L" — Founder");
 
         UpdateNavButtons();
@@ -1489,7 +1495,7 @@ namespace winrt::Founder::implementation
                 row.Children().Append(tb);
             }
 
-            if (e.isDirectory)
+            if (e.isDirectory || ::FounderCore::ZipService::IsZipFilePath(e.fullPath))
             {
                 FontIcon chev;
                 chev.Glyph(L"\uE76C");
@@ -1524,6 +1530,10 @@ namespace winrt::Founder::implementation
                     {
                         AppendMillerColumn(m_selectedMillerPath, columnIndex + 1);
                     }
+                    else if (::FounderCore::ZipService::IsZipFilePath(m_selectedMillerPath))
+                    {
+                        AppendMillerColumn(::FounderCore::ZipService::MakeZipVirtualPath(m_selectedMillerPath, L""), columnIndex + 1);
+                    }
                     else
                     {
                         while (static_cast<int>(MillerColumnsHost().Children().Size()) > columnIndex + 1)
@@ -1542,7 +1552,7 @@ namespace winrt::Founder::implementation
                 if (auto fi = lvi.Tag().try_as<winrt::Founder::FileItem>())
                 {
                     if (!fi.IsDirectory())
-                        ::FounderCore::FileSystemService::OpenItem(fi.FullPath().c_str());
+                        OpenPathFromUI(fi.FullPath().c_str(), false);
                 }
             }
         });
@@ -1622,13 +1632,21 @@ namespace winrt::Founder::implementation
         GalleryModifiedText().Text(item.DateModifiedText().empty() ? L"--" : item.DateModifiedText());
         auto tag = ::FounderCore::SettingsStore::Instance().GetTagForPath(item.FullPath().c_str());
         GalleryTagText().Text(tag.empty() ? ::FounderCore::I18n::HTr(L"无", L"None") : winrt::hstring(tag));
-        std::filesystem::path fp(item.FullPath().c_str());
-        GalleryPathText().Text(fp.parent_path().wstring());
+        std::wstring path = item.FullPath().c_str();
+        bool isZipEntry = ::FounderCore::ZipService::IsZipVirtualPath(path);
+        if (isZipEntry)
+        {
+            GalleryPathText().Text(::FounderCore::ZipService::GetParentPath(path));
+        }
+        else
+        {
+            std::filesystem::path fp(path);
+            GalleryPathText().Text(fp.parent_path().wstring());
+        }
         GalleryFallbackIcon().Glyph(item.IconGlyph());
 
-        std::wstring path = item.FullPath().c_str();
         auto kind = ::FounderCore::PreviewHost::ClassifyFile(path, item.IsDirectory());
-        if (kind == ::FounderCore::PreviewKind::Image)
+        if (kind == ::FounderCore::PreviewKind::Image && !isZipEntry)
         {
             GalleryPreviewImage().MaxWidth(10000.0);
             GalleryPreviewImage().MaxHeight(10000.0);
@@ -1638,6 +1656,44 @@ namespace winrt::Founder::implementation
             GalleryPreviewImage().Source(bmp);
             GalleryFallbackIcon().Visibility(Visibility::Collapsed);
             GalleryPreviewImage().Visibility(Visibility::Visible);
+        }
+        else if (kind == ::FounderCore::PreviewKind::Image && isZipEntry)
+        {
+            if (auto thumb = ::FounderCore::ThumbnailCache::DecodeShellThumbnail(path, 256, false, 0))
+            {
+                GalleryPreviewImage().MaxWidth(256.0);
+                GalleryPreviewImage().MaxHeight(256.0);
+                GalleryPreviewImage().Source(::FounderCore::ThumbnailCache::CreateImageSourceOnUIThread(*thumb));
+                GalleryFallbackIcon().Visibility(Visibility::Collapsed);
+                GalleryPreviewImage().Visibility(Visibility::Visible);
+            }
+            auto dq = DispatcherQueue();
+            auto weakThis = get_weak();
+            std::thread([weakThis, dq, path]()
+            {
+                std::wstring extracted;
+                if (::FounderCore::ZipService::ExtractEntryToTempCache(path, extracted) && !extracted.empty())
+                {
+                    dq.TryEnqueue([weakThis, path, extracted]()
+                    {
+                        if (auto strong = weakThis.get())
+                        {
+                            auto sel = strong->GalleryFilmstrip().SelectedItem().try_as<winrt::Founder::FileItem>();
+                            if (sel && std::wstring(sel.FullPath().c_str()) == path)
+                            {
+                                strong->GalleryPreviewImage().MaxWidth(10000.0);
+                                strong->GalleryPreviewImage().MaxHeight(10000.0);
+                                BitmapImage bmp;
+                                bmp.DecodePixelWidth(1200);
+                                bmp.UriSource(Windows::Foundation::Uri(L"file:///" + extracted));
+                                strong->GalleryPreviewImage().Source(bmp);
+                                strong->GalleryFallbackIcon().Visibility(Visibility::Collapsed);
+                                strong->GalleryPreviewImage().Visibility(Visibility::Visible);
+                            }
+                        }
+                    });
+                }
+            }).detach();
         }
         else if (auto thumb = ::FounderCore::ThumbnailCache::DecodeShellThumbnail(path, 256, item.IsDirectory(), item.TagTintArgb()))
         {
@@ -2770,6 +2826,34 @@ namespace winrt::Founder::implementation
             return;
         }
 
+        if (::FounderCore::ZipService::IsZipVirtualPath(path))
+        {
+            auto zCrumbs = ::FounderCore::ZipService::GetBreadcrumbs(path);
+            for (size_t i = 0; i < zCrumbs.size(); ++i)
+            {
+                if (i > 0)
+                {
+                    FontIcon sep;
+                    sep.Glyph(L"\uE76C");
+                    sep.FontSize(9);
+                    sep.Opacity(0.5);
+                    sep.VerticalAlignment(VerticalAlignment::Center);
+                    PathBarPanel().Children().Append(sep);
+                }
+                Button b;
+                b.Padding({ 6, 2, 6, 2 });
+                b.BorderThickness({ 0 });
+                b.CornerRadius({ 4, 4, 4, 4 });
+                b.Background(SolidColorBrush(Windows::UI::Colors::Transparent()));
+                b.Content(box_value(zCrumbs[i].first));
+                b.FontSize(12);
+                std::wstring target = zCrumbs[i].second;
+                b.Click([this, target](auto&&, auto&&) { NavigateTo(target); });
+                PathBarPanel().Children().Append(b);
+            }
+            return;
+        }
+
         std::vector<std::filesystem::path> crumbs;
         std::filesystem::path p(path);
         while (!p.empty())
@@ -3241,20 +3325,17 @@ namespace winrt::Founder::implementation
         auto items = GetSelectedItems();
         if (items.empty() && CurrentTab().viewMode == 2 && !m_selectedMillerPath.empty())
         {
-            ::FounderCore::FileSystemService::OpenItem(m_selectedMillerPath);
+            auto info = ::FounderCore::FileSystemService::GetDetailedInfo(m_selectedMillerPath);
+            OpenPathFromUI(m_selectedMillerPath, info.isDirectory);
             return;
         }
         for (auto const& it : items)
         {
-            if (it.IsDirectory())
-            {
-                if (IsCtrlDown())
-                    ::FounderCore::WindowManager::Instance().CreateNewWindow(it.FullPath().c_str());
-                else
-                    NavigateTo(it.FullPath().c_str());
+            std::wstring p = it.FullPath().c_str();
+            bool isDir = it.IsDirectory();
+            OpenPathFromUI(p, isDir);
+            if (isDir || ::FounderCore::ZipService::IsZipFilePath(p) || ::FounderCore::ZipService::IsZipVirtualPath(p))
                 return;
-            }
-            ::FounderCore::FileSystemService::OpenItem(it.FullPath().c_str());
         }
     }
 
@@ -3292,6 +3373,38 @@ namespace winrt::Founder::implementation
             return;
         }
 
+        if (::FounderCore::ZipService::IsZipVirtualPath(path))
+        {
+            std::wstring zipFile, rel;
+            ::FounderCore::ZipService::ParseZipVirtualPath(path, zipFile, rel);
+            add(::FounderCore::I18n::Tr(L"打开", L"Open"), L"\uE8E5", [this]() { OpenSelectedItems(); });
+            add(::FounderCore::I18n::Tr(L"快速查看", L"Quick Look"), L"\uE7B3", [this, path]()
+            {
+                ::FounderCore::WindowManager::Instance().ToggleQuickLook(path, [this](int d) { StepSelectionForQuickLook(d); }, GetPrimarySelectedItemScreenRect());
+            });
+            add(::FounderCore::I18n::Tr(L"显示简介", L"Get Info"), L"\uE946", [selPaths]() { ::FounderCore::WindowManager::Instance().ShowGetInfoWindows(selPaths); });
+            mf.Items().Append(MenuFlyoutSeparator());
+            if (!zipFile.empty())
+            {
+                add(::FounderCore::I18n::Tr(L"全部解压缩...", L"Extract All..."), L"\uE8B7", [this, zipFile]() { ShowExtractAllDialog(zipFile); });
+            }
+            if (!item.IsDirectory())
+            {
+                add(::FounderCore::I18n::Tr(L"拷贝", L"Copy"), L"\uE8C8", [path]()
+                {
+                    std::thread([path]()
+                    {
+                        std::wstring extracted;
+                        if (::FounderCore::ZipService::ExtractEntryToTempCache(path, extracted) && !extracted.empty())
+                            ::FounderCore::FileSystemService::CopyPathsToClipboard({ extracted }, false);
+                    }).detach();
+                });
+            }
+            add(::FounderCore::I18n::Tr(L"拷贝路径", L"Copy Path"), L"\uE71B", [path]() { ::FounderCore::FileSystemService::CopyTextToClipboard(path); });
+            mf.ShowAt(target, pt);
+            return;
+        }
+
         auto cap = ::FounderCore::FileSystemService::GetItemCapabilities(path);
         bool allCanDelete = true;
         bool allCanModifyInPlace = true;
@@ -3321,6 +3434,11 @@ namespace winrt::Founder::implementation
 
         // 2. Regular files & folders (macOS Finder order + Windows Run as Admin + capability filtering)
         add(::FounderCore::I18n::Tr(L"打开", L"Open"), L"\uE8E5", [this]() { OpenSelectedItems(); });
+
+        if (selPaths.size() == 1 && !item.IsDirectory() && ::FounderCore::ZipService::IsZipFilePath(path))
+        {
+            add(::FounderCore::I18n::Tr(L"全部解压缩...", L"Extract All..."), L"\uE8B7", [this, path]() { ShowExtractAllDialog(path); });
+        }
 
         if (selPaths.size() == 1 && !item.IsDirectory())
         {
@@ -3611,6 +3729,24 @@ namespace winrt::Founder::implementation
         if (CurrentTab().currentPath == L"founder://recyclebin")
         {
             add(::FounderCore::I18n::Tr(L"清倒回收站", L"Empty Recycle Bin"), L"\uE74D", [this]() { OnEmptyRecycleBinClick(nullptr, nullptr); });
+            mf.ShowAt(target, pt);
+            return;
+        }
+
+        if (::FounderCore::ZipService::IsZipVirtualPath(CurrentTab().currentPath))
+        {
+            std::wstring zipFile, rel;
+            if (::FounderCore::ZipService::ParseZipVirtualPath(CurrentTab().currentPath, zipFile, rel) && !zipFile.empty())
+            {
+                add(::FounderCore::I18n::Tr(L"全部解压缩...", L"Extract All..."), L"\uE8B7", [this, zipFile]() { ShowExtractAllDialog(zipFile); });
+                mf.Items().Append(MenuFlyoutSeparator());
+            }
+            add(::FounderCore::I18n::Tr(L"显示简介", L"Get Info"), L"\uE946", [this]() { ::FounderCore::WindowManager::Instance().ShowGetInfoWindow(CurrentTab().currentPath); });
+            MenuFlyoutSubItem sortSub;
+            sortSub.Text(::FounderCore::I18n::HTr(L"排序方式", L"Sort By"));
+            FontIcon sortIc; sortIc.Glyph(L"\uE8CB"); sortSub.Icon(sortIc);
+            PopulateSortSubMenu(sortSub);
+            mf.Items().Append(sortSub);
             mf.ShowAt(target, pt);
             return;
         }
@@ -4705,6 +4841,7 @@ namespace winrt::Founder::implementation
 
     void MainWindow::OnNewFolderClick(IInspectable const&, RoutedEventArgs const&)
     {
+        if (::FounderCore::ZipService::IsZipVirtualPath(CurrentTab().currentPath)) return;
         std::wstring created;
         if (::FounderCore::FileSystemService::CreateNewFolder(CurrentTab().currentPath, created))
             RefreshCurrentDirectory(created, false);
@@ -5457,7 +5594,14 @@ namespace winrt::Founder::implementation
         if (alt && key == VirtualKey::Up)
         {
             e.Handled(true);
-            std::filesystem::path p(CurrentTab().currentPath);
+            std::wstring cur = CurrentTab().currentPath;
+            if (::FounderCore::ZipService::IsZipVirtualPath(cur))
+            {
+                std::wstring parent = ::FounderCore::ZipService::GetParentPath(cur);
+                if (!parent.empty()) NavigateTo(parent);
+                return;
+            }
+            std::filesystem::path p(cur);
             if (p.has_parent_path() && p != p.parent_path()) NavigateTo(p.parent_path().wstring());
             return;
         }
@@ -5571,7 +5715,14 @@ namespace winrt::Founder::implementation
             flyout.Items().Append(mi);
         };
 
-        if (cur == L"THIS_PC" || cur == L"RECENTS" || cur == L"APPS" || cur.rfind(L"founder://", 0) == 0 || cur.rfind(L"TAG:", 0) == 0)
+        if (::FounderCore::ZipService::IsZipVirtualPath(cur))
+        {
+            auto crumbs = ::FounderCore::ZipService::GetBreadcrumbs(cur);
+            for (auto it = crumbs.rbegin(); it != crumbs.rend(); ++it)
+                addEntry(it->first, it->second, L"\uE8B7");
+            addEntry(::FounderCore::I18n::Tr(L"此电脑", L"This PC"), L"THIS_PC", L"\uE7F8");
+        }
+        else if (cur == L"THIS_PC" || cur == L"RECENTS" || cur == L"APPS" || cur.rfind(L"founder://", 0) == 0 || cur.rfind(L"TAG:", 0) == 0)
         {
             addEntry(FolderDisplayName(cur), cur, L"\uE8B7");
             addEntry(::FounderCore::I18n::Tr(L"此电脑", L"This PC"), L"THIS_PC", L"\uE7F8");
@@ -6266,6 +6417,423 @@ namespace winrt::Founder::implementation
         }).detach();
     }
 
+
+    void MainWindow::OnExtractAllCurrentZipClick(IInspectable const&, RoutedEventArgs const&)
+    {
+        std::wstring zipFile, rel;
+        if (::FounderCore::ZipService::ParseZipVirtualPath(CurrentTab().currentPath, zipFile, rel))
+        {
+            ShowExtractAllDialog(zipFile);
+        }
+    }
+
+    void MainWindow::OpenPathFromUI(std::wstring const& path, bool isDirectory)
+    {
+        if (path.empty()) return;
+
+        if (isDirectory)
+        {
+            if (IsCtrlDown())
+                ::FounderCore::WindowManager::Instance().CreateNewWindow(path);
+            else
+                NavigateTo(path);
+            return;
+        }
+
+        // Double-clicking a .zip file opens it inside Founder like a folder (Windows Explorer style)
+        if (::FounderCore::ZipService::IsZipFilePath(path))
+        {
+            std::wstring zipRoot = ::FounderCore::ZipService::MakeZipVirtualPath(path, L"");
+            if (IsCtrlDown())
+                ::FounderCore::WindowManager::Instance().CreateNewWindow(zipRoot);
+            else
+                NavigateTo(zipRoot);
+            return;
+        }
+
+        // Double-clicking a file inside a .zip archive
+        if (::FounderCore::ZipService::IsZipVirtualPath(path))
+        {
+            if (::FounderCore::ZipService::IsExecutableExtension(path))
+            {
+                ShowZipExecutablePrompt(path);
+            }
+            else
+            {
+                OpenZipEntryAsync(path);
+            }
+            return;
+        }
+
+        ::FounderCore::FileSystemService::OpenItem(path);
+    }
+
+    void MainWindow::OpenZipEntryAsync(std::wstring const& zipVirtualPath)
+    {
+        auto dq = DispatcherQueue();
+        auto weakThis = get_weak();
+        std::thread([weakThis, dq, zipVirtualPath]()
+        {
+            std::wstring extracted;
+            std::wstring err;
+            bool ok = ::FounderCore::ZipService::ExtractEntryToTempCache(zipVirtualPath, extracted, &err);
+            if (ok && !extracted.empty())
+            {
+                ::FounderCore::FileSystemService::OpenItem(extracted);
+            }
+            else
+            {
+                dq.TryEnqueue([weakThis, err]()
+                {
+                    if (auto strong = weakThis.get())
+                    {
+                        if (!strong->RootGrid().XamlRoot()) return;
+                        ContentDialog dlg;
+                        dlg.XamlRoot(strong->RootGrid().XamlRoot());
+                        dlg.Title(box_value(::FounderCore::I18n::HTr(L"无法打开压缩文件项目", L"Unable to Open Archive Entry")));
+                        dlg.Content(box_value(winrt::hstring(err.empty()
+                            ? ::FounderCore::I18n::Tr(L"提取该项目失败。", L"Failed to extract this entry.")
+                            : err)));
+                        dlg.CloseButtonText(::FounderCore::I18n::HTr(L"确定", L"OK"));
+                        dlg.ShowAsync();
+                    }
+                });
+            }
+        }).detach();
+    }
+
+    void MainWindow::ShowZipExecutablePrompt(std::wstring const& zipVirtualPath)
+    {
+        if (!RootGrid().XamlRoot()) return;
+
+        std::wstring zipFile, rel;
+        if (!::FounderCore::ZipService::ParseZipVirtualPath(zipVirtualPath, zipFile, rel))
+            return;
+
+        std::wstring fileName = ::FounderCore::ZipService::GetDisplayName(zipVirtualPath);
+
+        ContentDialog dlg;
+        dlg.XamlRoot(RootGrid().XamlRoot());
+        dlg.Title(box_value(::FounderCore::I18n::HTr(L"压缩(Zipped)文件夹", L"Compressed (Zipped) Folders")));
+
+        StackPanel body;
+        body.Spacing(8);
+        body.MaxWidth(420);
+
+        TextBlock lead;
+        lead.Text(::FounderCore::I18n::Tr(
+            L"此应用程序可能依赖于此压缩文件夹中的其他压缩文件。",
+            L"This application may depend on other compressed files in this folder."));
+        lead.TextWrapping(TextWrapping::Wrap);
+        lead.FontWeight(Microsoft::UI::Text::FontWeights::SemiBold());
+
+        TextBlock detail;
+        detail.Text(::FounderCore::I18n::IsChinese()
+            ? (L"要让 "" + fileName + L"" 正常运行，建议你先全部解压缩所有文件。")
+            : (L"For "" + fileName + L"" to run properly, it is recommended that you first extract all files."));
+        detail.TextWrapping(TextWrapping::Wrap);
+        detail.Opacity(0.85);
+
+        body.Children().Append(lead);
+        body.Children().Append(detail);
+        dlg.Content(body);
+
+        dlg.PrimaryButtonText(::FounderCore::I18n::HTr(L"全部解压缩", L"Extract All"));
+        dlg.SecondaryButtonText(::FounderCore::I18n::HTr(L"直接运行", L"Run"));
+        dlg.CloseButtonText(::FounderCore::I18n::HTr(L"取消", L"Cancel"));
+        dlg.DefaultButton(ContentDialogButton::Primary);
+
+        auto weakThis = get_weak();
+        auto op = dlg.ShowAsync();
+        op.Completed([weakThis, zipFile, zipVirtualPath](Windows::Foundation::IAsyncOperation<ContentDialogResult> const& asyncOp, Windows::Foundation::AsyncStatus status)
+        {
+            if (status != Windows::Foundation::AsyncStatus::Completed) return;
+            auto res = asyncOp.GetResults();
+            if (auto strong = weakThis.get())
+            {
+                if (res == ContentDialogResult::Primary)
+                {
+                    strong->ShowExtractAllDialog(zipFile);
+                }
+                else if (res == ContentDialogResult::Secondary)
+                {
+                    strong->OpenZipEntryAsync(zipVirtualPath);
+                }
+            }
+        });
+    }
+
+    void MainWindow::ShowExtractAllDialog(std::wstring const& zipFilePath)
+    {
+        if (zipFilePath.empty() || !RootGrid().XamlRoot()) return;
+
+        std::wstring defaultDest = ::FounderCore::ZipService::GetDefaultExtractDestination(zipFilePath);
+
+        ContentDialog dlg;
+        dlg.XamlRoot(RootGrid().XamlRoot());
+        dlg.Title(box_value(::FounderCore::I18n::HTr(L"提取压缩(Zipped)文件夹", L"Extract Compressed (Zipped) Folders")));
+        dlg.PrimaryButtonText(::FounderCore::I18n::HTr(L"提取", L"Extract"));
+        dlg.CloseButtonText(::FounderCore::I18n::HTr(L"取消", L"Cancel"));
+        dlg.DefaultButton(ContentDialogButton::Primary);
+
+        StackPanel panel;
+        panel.Spacing(10);
+        panel.MinWidth(420);
+
+        TextBlock label;
+        label.Text(::FounderCore::I18n::HTr(L"文件将被提取到这个文件夹：", L"Files will be extracted to this folder:"));
+        label.FontSize(13);
+
+        Grid pathRow;
+        pathRow.ColumnSpacing(8);
+        ColumnDefinition c0, c1;
+        c0.Width(GridLengthHelper::FromValueAndType(1.0, GridUnitType::Star));
+        c1.Width(GridLengthHelper::Auto());
+        pathRow.ColumnDefinitions().Append(c0);
+        pathRow.ColumnDefinitions().Append(c1);
+
+        TextBox destBox;
+        destBox.Text(defaultDest);
+        destBox.HorizontalAlignment(HorizontalAlignment::Stretch);
+        Grid::SetColumn(destBox, 0);
+
+        Button browseBtn;
+        browseBtn.Content(box_value(::FounderCore::I18n::HTr(L"浏览...", L"Browse...")));
+        Grid::SetColumn(browseBtn, 1);
+
+        HWND ownerHwnd = GetHwnd();
+        browseBtn.Click([ownerHwnd, destBox](auto&&, auto&&)
+        {
+            winrt::com_ptr<IFileOpenDialog> fod;
+            if (SUCCEEDED(CoCreateInstance(CLSID_FileOpenDialog, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(fod.put()))) && fod)
+            {
+                DWORD opts = 0;
+                if (SUCCEEDED(fod->GetOptions(&opts)))
+                    fod->SetOptions(opts | FOS_PICKFOLDERS | FOS_FORCEFILESYSTEM | FOS_PATHMUSTEXIST);
+
+                std::wstring cur = destBox.Text().c_str();
+                std::filesystem::path initDir(cur);
+                std::error_code ec;
+                if (!std::filesystem::exists(initDir, ec) && initDir.has_parent_path())
+                    initDir = initDir.parent_path();
+                if (!initDir.empty() && std::filesystem::exists(initDir, ec))
+                {
+                    winrt::com_ptr<IShellItem> initItem;
+                    if (SUCCEEDED(SHCreateItemFromParsingName(initDir.c_str(), nullptr, IID_PPV_ARGS(initItem.put()))) && initItem)
+                        fod->SetFolder(initItem.get());
+                }
+
+                if (SUCCEEDED(fod->Show(ownerHwnd)))
+                {
+                    winrt::com_ptr<IShellItem> result;
+                    if (SUCCEEDED(fod->GetResult(result.put())) && result)
+                    {
+                        PWSTR pszPath = nullptr;
+                        if (SUCCEEDED(result->GetDisplayName(SIGDN_FILESYSPATH, &pszPath)) && pszPath)
+                        {
+                            destBox.Text(pszPath);
+                            CoTaskMemFree(pszPath);
+                        }
+                    }
+                }
+            }
+        });
+
+        pathRow.Children().Append(destBox);
+        pathRow.Children().Append(browseBtn);
+
+        CheckBox showAfterCb;
+        showAfterCb.Content(box_value(::FounderCore::I18n::HTr(L"完成后显示提取的文件", L"Show extracted files when complete")));
+        showAfterCb.IsChecked(true);
+
+        panel.Children().Append(label);
+        panel.Children().Append(pathRow);
+        panel.Children().Append(showAfterCb);
+        dlg.Content(panel);
+
+        auto weakThis = get_weak();
+        auto op = dlg.ShowAsync();
+        op.Completed([weakThis, zipFilePath, destBox, showAfterCb](Windows::Foundation::IAsyncOperation<ContentDialogResult> const& asyncOp, Windows::Foundation::AsyncStatus status)
+        {
+            if (status != Windows::Foundation::AsyncStatus::Completed || asyncOp.GetResults() != ContentDialogResult::Primary)
+                return;
+            std::wstring dest = destBox.Text().c_str();
+            size_t a = dest.find_first_not_of(L" \t\r\n");
+            size_t b = dest.find_last_not_of(L" \t\r\n");
+            if (a == std::wstring::npos) return;
+            dest = dest.substr(a, b - a + 1);
+            bool showAfter = showAfterCb.IsChecked().Value();
+            if (auto strong = weakThis.get())
+                strong->ExtractZipAsync(zipFilePath, dest, showAfter);
+        });
+    }
+
+    void MainWindow::ExtractZipAsync(std::wstring zipFilePath, std::wstring destDir, bool showWhenComplete)
+    {
+        if (zipFilePath.empty() || destDir.empty()) return;
+
+        std::wstring zipName = std::filesystem::path(zipFilePath).filename().wstring();
+        if (zipName.empty()) zipName = zipFilePath;
+
+        Window progWin;
+        progWin.Title(::FounderCore::I18n::HTr(L"正在提取...", L"Extracting..."));
+        progWin.ExtendsContentIntoTitleBar(true);
+        if (Microsoft::UI::Composition::SystemBackdrops::MicaController::IsSupported())
+            progWin.SystemBackdrop(Microsoft::UI::Xaml::Media::MicaBackdrop());
+
+        Grid root;
+        root.Padding({ 18, 14, 18, 14 });
+        root.RowSpacing(8);
+        RowDefinition r0, r1, r2;
+        r0.Height(GridLengthHelper::Auto());
+        r1.Height(GridLengthHelper::Auto());
+        r2.Height(GridLengthHelper::Auto());
+        root.RowDefinitions().Append(r0);
+        root.RowDefinitions().Append(r1);
+        root.RowDefinitions().Append(r2);
+
+        TextBlock titleTb;
+        titleTb.Text(::FounderCore::I18n::Tr(L"正在解压 \"", L"Extracting \"") + zipName + L"\"...");
+        titleTb.FontSize(13);
+        titleTb.FontWeight(Microsoft::UI::Text::FontWeights::SemiBold());
+        titleTb.TextTrimming(TextTrimming::CharacterEllipsis);
+        titleTb.Margin({ 0, 0, 36, 0 });
+        Grid::SetRow(titleTb, 0);
+        root.Children().Append(titleTb);
+
+        ProgressBar progBar;
+        progBar.IsIndeterminate(true);
+        progBar.Minimum(0);
+        progBar.Maximum(100);
+        progBar.HorizontalAlignment(HorizontalAlignment::Stretch);
+        Grid::SetRow(progBar, 1);
+        root.Children().Append(progBar);
+
+        Grid bottomRow;
+        ColumnDefinition bc0, bc1;
+        bc0.Width(GridLengthHelper::FromValueAndType(1.0, GridUnitType::Star));
+        bc1.Width(GridLengthHelper::Auto());
+        bottomRow.ColumnDefinitions().Append(bc0);
+        bottomRow.ColumnDefinitions().Append(bc1);
+
+        TextBlock subtitleTb;
+        subtitleTb.Text(::FounderCore::I18n::HTr(L"正在准备解压...", L"Preparing extraction..."));
+        subtitleTb.FontSize(11.5);
+        subtitleTb.Opacity(0.7);
+        subtitleTb.VerticalAlignment(VerticalAlignment::Center);
+        subtitleTb.TextTrimming(TextTrimming::CharacterEllipsis);
+        Grid::SetColumn(subtitleTb, 0);
+        bottomRow.Children().Append(subtitleTb);
+
+        Button cancelBtn;
+        cancelBtn.Content(box_value(::FounderCore::I18n::HTr(L"取消", L"Cancel")));
+        cancelBtn.FontSize(12);
+        cancelBtn.Padding({ 12, 3, 12, 3 });
+        Grid::SetColumn(cancelBtn, 1);
+        bottomRow.Children().Append(cancelBtn);
+
+        Grid::SetRow(bottomRow, 2);
+        root.Children().Append(bottomRow);
+        progWin.Content(root);
+
+        if (auto appWin = progWin.AppWindow())
+        {
+            HWND ownerHwnd = GetHwnd();
+            UINT dpi = ownerHwnd ? GetDpiForWindow(ownerHwnd) : 96;
+            int wPx = MulDiv(390, dpi, 96);
+            int hPx = MulDiv(132, dpi, 96);
+            appWin.Resize({ wPx, hPx });
+            if (auto presenter = appWin.Presenter().try_as<Microsoft::UI::Windowing::OverlappedPresenter>())
+            {
+                presenter.IsResizable(false);
+                presenter.IsMaximizable(false);
+                presenter.IsMinimizable(false);
+            }
+            RECT rc{};
+            if (ownerHwnd && GetWindowRect(ownerHwnd, &rc))
+            {
+                int x = rc.left + ((rc.right - rc.left) - wPx) / 2;
+                int y = rc.top + ((rc.bottom - rc.top) - hPx) / 2;
+                appWin.Move({ x, y });
+            }
+        }
+
+        auto cancelled = std::make_shared<std::atomic<bool>>(false);
+        auto closed = std::make_shared<std::atomic<bool>>(false);
+        cancelBtn.Click([cancelled, cancelBtn](auto&&, auto&&)
+        {
+            cancelled->store(true);
+            cancelBtn.IsEnabled(false);
+        });
+        progWin.Closed([cancelled, closed](auto&&, auto&&)
+        {
+            closed->store(true);
+            cancelled->store(true);
+        });
+        progWin.Activate();
+
+        auto dq = DispatcherQueue();
+        auto weakThis = get_weak();
+        auto lastUiTick = std::make_shared<std::atomic<uint64_t>>(0);
+
+        std::thread([weakThis, dq, progWin, progBar, subtitleTb, cancelled, closed, lastUiTick, zipFilePath, destDir, showWhenComplete]()
+        {
+            std::wstring err;
+            bool ok = ::FounderCore::ZipService::ExtractAll(
+                zipFilePath,
+                destDir,
+                *cancelled,
+                [dq, progBar, subtitleTb, closed, lastUiTick](uint64_t done, uint64_t total, std::wstring const& curName)
+                {
+                    uint64_t now = GetTickCount64();
+                    uint64_t prev = lastUiTick->load();
+                    if (done < total && now - prev < 50) return;
+                    lastUiTick->store(now);
+                    dq.TryEnqueue([progBar, subtitleTb, closed, done, total, curName]()
+                    {
+                        if (closed->load()) return;
+                        if (total > 0)
+                        {
+                            progBar.IsIndeterminate(false);
+                            progBar.Value(static_cast<double>(done) * 100.0 / static_cast<double>(total));
+                            std::wstring label = std::to_wstring(done) + L" / " + std::to_wstring(total);
+                            if (!curName.empty()) label += L" — " + curName;
+                            subtitleTb.Text(label);
+                        }
+                    });
+                },
+                &err);
+
+            dq.TryEnqueue([weakThis, progWin, closed, cancelled, ok, err, destDir, showWhenComplete]()
+            {
+                if (!closed->load())
+                {
+                    closed->store(true);
+                    progWin.Close();
+                }
+                if (auto strong = weakThis.get())
+                {
+                    if (ok && !cancelled->load())
+                    {
+                        if (showWhenComplete)
+                            strong->NavigateTo(destDir);
+                        else
+                            strong->RefreshCurrentDirectory(L"", false);
+                    }
+                    else if (!cancelled->load() && !err.empty() && strong->RootGrid().XamlRoot())
+                    {
+                        ContentDialog dlg;
+                        dlg.XamlRoot(strong->RootGrid().XamlRoot());
+                        dlg.Title(box_value(::FounderCore::I18n::HTr(L"解压失败", L"Extraction Failed")));
+                        dlg.Content(box_value(winrt::hstring(err)));
+                        dlg.CloseButtonText(::FounderCore::I18n::HTr(L"确定", L"OK"));
+                        dlg.ShowAsync();
+                    }
+                }
+            });
+        }).detach();
+    }
+
     void MainWindow::ApplyLocalization()
     {
         using ::FounderCore::I18n::HTr;
@@ -6308,6 +6876,7 @@ namespace winrt::Founder::implementation
         MoreUndoItem().Text(::FounderCore::UndoManager::Instance().UndoMenuLabel());
         MoreRedoItem().Text(::FounderCore::UndoManager::Instance().RedoMenuLabel());
         MoreNewFolderItem().Text(HTr(L"新建文件夹", L"New Folder"));
+        MoreExtractAllItem().Text(HTr(L"全部解压缩...", L"Extract All..."));
         MoreNewWindowItem().Text(HTr(L"新建窗口", L"New Window"));
         MoreGoToFolderItem().Text(HTr(L"前往文件夹...", L"Go to Folder..."));
         MoreQuickLookItem().Text(HTr(L"快速查看", L"Quick Look"));
@@ -6336,6 +6905,8 @@ namespace winrt::Founder::implementation
         // Recycle Bin Banner
         RecycleBinBannerText().Text(HTr(L"回收站中的项目可以右键 \"放回原处\" 或清倒。", L"Right-click items in the Recycle Bin to Put Back, or empty the bin."));
         EmptyRecycleBinBtn().Content(box_value(HTr(L"清倒回收站", L"Empty Recycle Bin")));
+        ZipArchiveBannerText().Text(HTr(L"正在浏览压缩的文件夹。", L"Browsing compressed folder."));
+        ExtractAllBannerBtn().Content(box_value(HTr(L"全部解压缩...", L"Extract All...")));
 
         // List View column headers
         HeaderNameBtn().Content(box_value(HTr(L"名称", L"Name")));
