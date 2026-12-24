@@ -3,6 +3,8 @@
 #include "SettingsStore.h"
 #include "WindowManager.h"
 #include "Win11ContextMenuService.h"
+#include "SystemIntegration.h"
+#include "DesktopQuickLookService.h"
 
 using namespace winrt;
 using namespace Microsoft::UI::Xaml;
@@ -20,17 +22,30 @@ namespace winrt::Founder::implementation
 #endif
     }
 
-    void App::OnLaunched(LaunchActivatedEventArgs const&)
+    void App::OnLaunched(LaunchActivatedEventArgs const& args)
     {
         ::FounderCore::SettingsStore::Instance().Load();
         ::FounderCore::Win11ContextMenuService::Instance().WarmUpAsync();
 
-        int argc = 0;
-        LPWSTR* argv = CommandLineToArgvW(GetCommandLineW(), &argc);
+        std::wstring cmdLine = GetCommandLineW();
+        // Path-safe splitting: keeps drive roots passed as "E:\" intact (see WindowManager).
+        auto argv = ::FounderCore::WindowManager::SplitCommandLinePathSafe(cmdLine);
+        int argc = static_cast<int>(argv.size());
         std::wstring targetPath;
         std::wstring selectFile;
+        bool backgroundLaunch = false;
 
-        if (argv)
+        if (argc <= 1 && args)
+        {
+            auto launchArgs = std::wstring(args.Arguments());
+            if (!launchArgs.empty())
+            {
+                auto extra = ::FounderCore::WindowManager::SplitCommandLinePathSafe(launchArgs);
+                argv.insert(argv.end(), extra.begin(), extra.end());
+                argc = static_cast<int>(argv.size());
+            }
+        }
+
         {
             for (int i = 1; i < argc; ++i)
             {
@@ -52,26 +67,50 @@ namespace winrt::Founder::implementation
                         };
                         out << "  [" << toU8(verbs[k].itemType) << "] " << toU8(verbs[k].packageName) << " -> " << toU8(verbs[k].clsidStr) << "\n";
                     }
-                    LocalFree(argv);
                     Exit();
                     return;
                 }
+                else if (_wcsicmp(arg.c_str(), L"--background") == 0 || _wcsicmp(arg.c_str(), L"/background") == 0)
+                {
+                    backgroundLaunch = true;
+                }
                 else if (arg == L"--select" && i + 1 < argc)
                 {
-                    selectFile = argv[++i];
+                    selectFile = ::FounderCore::WindowManager::NormalizeLaunchPathArg(argv[++i]);
                 }
                 else if (arg.rfind(L"/select,", 0) == 0)
                 {
-                    selectFile = arg.substr(8);
-                    if (selectFile.size() >= 2 && selectFile.front() == L'"' && selectFile.back() == L'"')
-                        selectFile = selectFile.substr(1, selectFile.size() - 2);
+                    selectFile = ::FounderCore::WindowManager::NormalizeLaunchPathArg(arg.substr(8));
                 }
-                else if (!arg.empty() && arg[0] != L'-' && arg[0] != L'/')
+                else if (!arg.empty() && arg[0] != L'-' &&
+                         !(arg[0] == L'/' && !::FounderCore::WindowManager::IsKnownLaunchToken(arg)))
                 {
-                    targetPath = arg;
+                    // Invalid garbage (e.g. a lone '"') normalizes to empty and is ignored,
+                    // so Founder never opens a blank window titled '"'.
+                    std::wstring normalized = ::FounderCore::WindowManager::NormalizeLaunchPathArg(arg);
+                    if (!normalized.empty())
+                        targetPath = normalized;
                 }
             }
-            LocalFree(argv);
+        }
+
+        if (backgroundLaunch)
+        {
+            // Silent login autostart: never pop a window, and never wake an existing instance.
+            if (::FounderCore::WindowManager::IsPrimaryInstanceRunning())
+            {
+                Exit();
+                return;
+            }
+            if (!::FounderCore::SystemIntegration::IsDefaultFileManager())
+            {
+                Exit();
+                return;
+            }
+            // Trayless background residency: no MainWindow, no tray icon; only desktop Space Quick Look.
+            ::FounderCore::WindowManager::Instance().StartSingleInstanceServer();
+            ::FounderCore::SystemIntegration::SyncDesktopQuickLook();
+            return;
         }
 
         // If another Founder instance is already running, forward the request and exit cleanly
@@ -83,5 +122,8 @@ namespace winrt::Founder::implementation
 
         ::FounderCore::WindowManager::Instance().StartSingleInstanceServer();
         ::FounderCore::WindowManager::Instance().OpenFolderOrSelect(targetPath, selectFile, false);
+
+        // If Founder is the default file manager, desktop Space Quick Look is active right away.
+        ::FounderCore::SystemIntegration::SyncDesktopQuickLook();
     }
 }

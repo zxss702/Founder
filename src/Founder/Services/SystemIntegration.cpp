@@ -1,6 +1,8 @@
 #include "pch.h"
 #include "SystemIntegration.h"
 #include "I18n.h"
+#include "DesktopQuickLookService.h"
+#include "WindowManager.h"
 #include <appmodel.h>
 
 namespace FounderCore
@@ -125,6 +127,14 @@ namespace FounderCore
             SetRegStringValue(HKEY_CURRENT_USER, ctxCmdKey.c_str(), nullptr, cmd);
         }
 
+        // Also take over Desktop Recycle Bin double-click so it opens Founder's native Recycle Bin view.
+        constexpr const wchar_t* kRecycleBinShellKey = L"Software\\Classes\\CLSID\\{645FF040-5081-101B-9F08-00AA002F954E}\\shell";
+        constexpr const wchar_t* kRecycleBinOpenCmdKey = L"Software\\Classes\\CLSID\\{645FF040-5081-101B-9F08-00AA002F954E}\\shell\\open\\command";
+        std::wstring recycleCmd = L"\"" + launchExe + L"\" \"founder://recyclebin\"";
+        ok &= SetRegStringValue(HKEY_CURRENT_USER, kRecycleBinShellKey, nullptr, L"open");
+        ok &= SetRegStringValue(HKEY_CURRENT_USER, kRecycleBinOpenCmdKey, nullptr, recycleCmd);
+        DeleteRegValueSafe(HKEY_CURRENT_USER, kRecycleBinOpenCmdKey, L"DelegateExecute");
+
         SHChangeNotify(SHCNE_ASSOCCHANGED, SHCNF_IDLIST, nullptr, nullptr);
         return ok;
     }
@@ -139,8 +149,54 @@ namespace FounderCore
             RegDeleteTreeW(HKEY_CURRENT_USER, (shellKey + L"\\OpenInFounder").c_str());
             DeleteRegValueSafe(HKEY_CURRENT_USER, shellKey.c_str(), nullptr);
         }
+        // Clean up Desktop Recycle Bin open override (leaves any unrelated subkeys untouched).
+        RegDeleteTreeW(HKEY_CURRENT_USER, L"Software\\Classes\\CLSID\\{645FF040-5081-101B-9F08-00AA002F954E}\\shell\\open");
+        DeleteRegValueSafe(HKEY_CURRENT_USER, L"Software\\Classes\\CLSID\\{645FF040-5081-101B-9F08-00AA002F954E}\\shell", nullptr);
+        RegDeleteKeyW(HKEY_CURRENT_USER, L"Software\\Classes\\CLSID\\{645FF040-5081-101B-9F08-00AA002F954E}\\shell");
+        RegDeleteKeyW(HKEY_CURRENT_USER, L"Software\\Classes\\CLSID\\{645FF040-5081-101B-9F08-00AA002F954E}");
+
         RegDeleteTreeW(HKEY_CURRENT_USER, L"Software\\Microsoft\\Windows\\CurrentVersion\\App Paths\\founder.exe");
         SHChangeNotify(SHCNE_ASSOCCHANGED, SHCNF_IDLIST, nullptr, nullptr);
         return true;
+    }
+
+    bool SystemIntegration::RegisterBackgroundAutostart(bool enable)
+    {
+        constexpr const wchar_t* kRunKey = L"Software\\Microsoft\\Windows\\CurrentVersion\\Run";
+        if (!enable)
+        {
+            DeleteRegValueSafe(HKEY_CURRENT_USER, kRunKey, L"Founder");
+            return true;
+        }
+        std::wstring launchExe = GetLaunchExeForRegistry();
+        if (launchExe.empty()) return false;
+        std::wstring cmd = L"\"" + launchExe + L"\" --background";
+        return SetRegStringValue(HKEY_CURRENT_USER, kRunKey, L"Founder", cmd);
+    }
+
+    void SystemIntegration::SyncDesktopQuickLook()
+    {
+        auto& svc = DesktopQuickLookService::Instance();
+        if (IsFounderDefaultForFolders())
+        {
+            if (!svc.IsRunning())
+                svc.Start(winrt::Microsoft::UI::Dispatching::DispatcherQueue::GetForCurrentThread());
+            WindowManager::Instance().EnsureBackgroundKeepAlive();
+        }
+        else if (svc.IsRunning())
+        {
+            svc.Stop();
+        }
+    }
+
+    bool SystemIntegration::SetDefaultFileManager(bool enable)
+    {
+        bool ok = enable ? RunEnableScript() : RunRestoreScript();
+        bool actual = IsFounderDefaultForFolders();
+        RegisterBackgroundAutostart(actual);
+        SyncDesktopQuickLook();
+        if (!actual)
+            WindowManager::Instance().ExitIfIdleAndNotResident();
+        return ok;
     }
 }

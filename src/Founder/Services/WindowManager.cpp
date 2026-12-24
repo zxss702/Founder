@@ -6,6 +6,8 @@
 #include "SettingsWindow.xaml.h"
 #include "GetInfoWindow.xaml.h"
 #include "QuickLookWindow.xaml.h"
+#include "SystemIntegration.h"
+#include "DesktopQuickLookService.h"
 #include <winrt/Microsoft.UI.Interop.h>
 
 namespace FounderCore
@@ -14,6 +16,113 @@ namespace FounderCore
     {
         constexpr const wchar_t* kPipeName = L"\\\\.\\pipe\\FounderSingleInstancePipe_v1";
         constexpr UINT kAppIconResourceId = 101;
+    }
+
+    std::vector<std::wstring> WindowManager::SplitCommandLinePathSafe(std::wstring const& cmdLine)
+    {
+        // CommandLineToArgvW treats \" as an escaped literal quote, so a drive root or folder
+        // passed as "E:\" / "C:\Users\zxs20\" arrives mangled as E:" / C:\Users\zxs20" (and can
+        // swallow the following arguments). Windows paths can never contain '"', so inside a
+        // quoted argument every '"' simply terminates the argument.
+        std::vector<std::wstring> args;
+        size_t i = 0;
+        const size_t n = cmdLine.size();
+        while (i < n)
+        {
+            while (i < n && (cmdLine[i] == L' ' || cmdLine[i] == L'\t')) ++i;
+            if (i >= n) break;
+            std::wstring cur;
+            if (cmdLine[i] == L'"')
+            {
+                ++i;
+                while (i < n && cmdLine[i] != L'"') cur.push_back(cmdLine[i++]);
+                if (i < n) ++i; // closing quote
+                // Characters glued after the closing quote belong to the same argument.
+                while (i < n && cmdLine[i] != L' ' && cmdLine[i] != L'\t')
+                {
+                    if (cmdLine[i] != L'"') cur.push_back(cmdLine[i]);
+                    ++i;
+                }
+            }
+            else
+            {
+                while (i < n && cmdLine[i] != L' ' && cmdLine[i] != L'\t')
+                {
+                    // e.g. /select,"E:\" : quotes are never part of a path
+                    if (cmdLine[i] != L'"') cur.push_back(cmdLine[i]);
+                    ++i;
+                }
+            }
+            args.push_back(std::move(cur));
+        }
+        return args;
+    }
+
+    bool WindowManager::IsKnownLaunchToken(std::wstring const& arg)
+    {
+        std::wstring lower = arg;
+        std::transform(lower.begin(), lower.end(), lower.begin(), ::towlower);
+        return lower.rfind(L"founder://", 0) == 0 ||
+               lower.rfind(L"shell:", 0) == 0 ||
+               lower.rfind(L"zip://", 0) == 0 ||
+               lower.rfind(L"search:", 0) == 0 ||
+               lower.rfind(L"tag:", 0) == 0 ||
+               lower == L"this_pc" ||
+               lower == L"recents" ||
+               lower == L"apps";
+    }
+
+    std::wstring WindowManager::NormalizeLaunchPathArg(std::wstring arg)
+    {
+        auto trim = [](std::wstring& s)
+        {
+            size_t b = 0, e = s.size();
+            while (b < e && iswspace(s[b])) ++b;
+            while (e > b && iswspace(s[e - 1])) --e;
+            s = s.substr(b, e - b);
+        };
+        trim(arg);
+        while (arg.size() >= 2 && arg.front() == L'"' && arg.back() == L'"')
+        {
+            arg = arg.substr(1, arg.size() - 2);
+            trim(arg);
+        }
+        if (arg.empty()) return L"";
+
+        if (IsKnownLaunchToken(arg))
+        {
+            std::wstring lower = arg;
+            std::transform(lower.begin(), lower.end(), lower.begin(), ::towlower);
+            if (lower == L"founder://recyclebin" ||
+                lower == L"shell:recyclebinfolder" ||
+                lower.find(L"{645ff040-5081-101b-9f08-00aa002f954e}") != std::wstring::npos)
+            {
+                return L"founder://recyclebin";
+            }
+            return arg;
+        }
+        if (arg.find(L"{645ff040-5081-101b-9f08-00aa002f954e}") != std::wstring::npos)
+            return L"founder://recyclebin";
+
+        // Mangled trailing backslash: X:" -> X:\ , C:\dir" -> C:\dir\ (quote is illegal in paths)
+        if (arg.size() >= 2 && arg.back() == L'"')
+            arg.back() = L'\\';
+        arg.erase(std::remove(arg.begin(), arg.end(), L'"'), arg.end());
+        trim(arg);
+        if (arg.empty()) return L"";
+
+        // Bare drive "E:" means "current directory on E:", a drive root must be "E:\"
+        if (arg.size() == 2 && iswascii(arg[0]) && iswalpha(arg[0]) && arg[1] == L':')
+            arg.push_back(L'\\');
+
+        // Reject garbage that is only punctuation (e.g. a lone '"' or '\')
+        bool meaningful = false;
+        for (wchar_t ch : arg)
+        {
+            if (iswalnum(ch) || ch >= 0x80) { meaningful = true; break; }
+        }
+        if (!meaningful) return L"";
+        return arg;
     }
 
     WindowManager& WindowManager::Instance()
@@ -63,6 +172,15 @@ namespace FounderCore
         return true;
     }
 
+    bool WindowManager::IsPrimaryInstanceRunning()
+    {
+        if (WaitNamedPipeW(kPipeName, 0))
+            return true;
+        DWORD err = GetLastError();
+        // A busy pipe means the primary instance exists but is serving another client right now.
+        return err == ERROR_PIPE_BUSY || err == ERROR_SEM_TIMEOUT;
+    }
+
     void WindowManager::StartSingleInstanceServer()
     {
         if (m_pipeRunning.exchange(true)) return;
@@ -92,6 +210,8 @@ namespace FounderCore
                         auto bar = msg.find(L'|');
                         std::wstring folder = (bar == std::wstring::npos) ? msg : msg.substr(0, bar);
                         std::wstring sel = (bar == std::wstring::npos) ? L"" : msg.substr(bar + 1);
+                        folder = NormalizeLaunchPathArg(folder);
+                        sel = NormalizeLaunchPathArg(sel);
                         if (m_uiQueue)
                         {
                             m_uiQueue.TryEnqueue([this, folder, sel]()
@@ -113,11 +233,65 @@ namespace FounderCore
         m_pipeRunning.store(false);
     }
 
+    bool WindowManager::IsBackgroundResident() const
+    {
+        return SystemIntegration::IsDefaultFileManager() && DesktopQuickLookService::Instance().IsRunning();
+    }
+
+    bool WindowManager::HasVisibleWindows() const
+    {
+        return !m_mainWindows.empty() || m_settings || !m_infoWindows.empty() || IsQuickLookOpen();
+    }
+
+    void WindowManager::EnsureBackgroundKeepAlive()
+    {
+        if (!IsBackgroundResident()) return;
+        if (!m_quickLook)
+        {
+            // Constructing the Quick Look window does not show it; a hidden, never-closed
+            // XAML window keeps the process (and its message loop) alive without any tray icon.
+            m_quickLook = winrt::make<winrt::Founder::implementation::QuickLookWindow>();
+            HWND qlHwnd = nullptr;
+            if (auto native = m_quickLook.try_as<::IWindowNative>()) native->get_WindowHandle(&qlHwnd);
+            m_quickLookHwnd.store(qlHwnd);
+        }
+        if (!m_pipeRunning.load())
+            StartSingleInstanceServer();
+    }
+
+    void WindowManager::ExitIfIdleAndNotResident()
+    {
+        if (IsBackgroundResident()) return;
+        if (HasVisibleWindows()) return;
+        StopSingleInstanceServer();
+        if (m_quickLook)
+        {
+            auto impl = winrt::get_self<winrt::Founder::implementation::QuickLookWindow>(m_quickLook);
+            m_quickLook = nullptr;
+            if (impl) impl->ForceClose();
+        }
+        try { winrt::Microsoft::UI::Xaml::Application::Current().Exit(); } catch (...) {}
+    }
+
     void WindowManager::CheckAllWindowsClosed()
     {
         if (m_mainWindows.empty() && !m_settings && m_infoWindows.empty() && !IsQuickLookOpen())
         {
+            if (IsBackgroundResident())
+            {
+                // Stay silently resident (no windows, no tray icon) so desktop Space Quick Look keeps working,
+                // and keep listening so the next Founder launch can open a MainWindow.
+                EnsureBackgroundKeepAlive();
+                return;
+            }
             StopSingleInstanceServer();
+            if (m_quickLook)
+            {
+                // Only a hidden keep-alive Quick Look can remain here; close it so the app can exit.
+                auto impl = winrt::get_self<winrt::Founder::implementation::QuickLookWindow>(m_quickLook);
+                m_quickLook = nullptr;
+                if (impl) impl->ForceClose();
+            }
         }
     }
 
@@ -140,7 +314,16 @@ namespace FounderCore
 
     void WindowManager::OpenFolderOrSelect(std::wstring const& folderPath, std::wstring const& selectFile, bool forceNewWindow)
     {
-        std::wstring targetFolder = folderPath;
+        std::wstring targetFolder = NormalizeLaunchPathArg(folderPath);
+        {
+            std::wstring lower = targetFolder;
+            std::transform(lower.begin(), lower.end(), lower.begin(), ::towlower);
+            if (lower == L"shell:recyclebinfolder" ||
+                lower.find(L"{645ff040-5081-101b-9f08-00aa002f954e}") != std::wstring::npos)
+            {
+                targetFolder = L"founder://recyclebin";
+            }
+        }
         if (!selectFile.empty())
         {
             std::filesystem::path p(selectFile);
@@ -188,7 +371,13 @@ namespace FounderCore
             m_activeMain = m_mainWindows.empty() ? nullptr : m_mainWindows.back();
         }
         // Independent multi-window lifecycle: closing a MainWindow does NOT close Settings or GetInfo!
-        if (m_mainWindows.empty() && m_quickLook)
+        if (m_mainWindows.empty() && m_quickLook && IsBackgroundResident())
+        {
+            // Keep the Quick Look window alive (hidden) as the background keep-alive window.
+            auto impl = winrt::get_self<winrt::Founder::implementation::QuickLookWindow>(m_quickLook);
+            if (impl && impl->IsOpen()) impl->HideQuickLook();
+        }
+        else if (m_mainWindows.empty() && m_quickLook)
         {
             auto impl = winrt::get_self<winrt::Founder::implementation::QuickLookWindow>(m_quickLook);
             impl->ForceClose();
@@ -238,7 +427,11 @@ namespace FounderCore
         return impl->IsOpen();
     }
 
-    void WindowManager::ToggleQuickLook(std::wstring const& filePath, std::function<void(int)> onStepCallback, std::optional<RECT> originRect)
+    void WindowManager::ToggleQuickLook(
+        std::wstring const& filePath,
+        std::function<void(int)> onStepCallback,
+        std::optional<RECT> originRect,
+        bool fromDesktop)
     {
         if (IsQuickLookOpen())
         {
@@ -253,27 +446,69 @@ namespace FounderCore
             m_quickLook = winrt::make<winrt::Founder::implementation::QuickLookWindow>();
         }
 
+        HWND qlHwnd = nullptr;
+        if (auto native = m_quickLook.try_as<::IWindowNative>()) native->get_WindowHandle(&qlHwnd);
+        m_quickLookHwnd.store(qlHwnd);
+
+        // When triggered from the Windows Desktop, ownerHwnd MUST be nullptr so Quick Look
+        // centers on the monitor work area rather than an existing Founder MainWindow.
         HWND ownerHwnd = nullptr;
-        if (m_activeMain)
+        if (!fromDesktop && m_activeMain)
         {
             auto mainImpl = winrt::get_self<winrt::Founder::implementation::MainWindow>(m_activeMain);
             ownerHwnd = mainImpl->GetHwnd();
         }
 
+        m_quickLookOpen.store(true);
         auto impl = winrt::get_self<winrt::Founder::implementation::QuickLookWindow>(m_quickLook);
         impl->ShowForPath(
             filePath,
             ownerHwnd,
             std::move(onStepCallback),
-            [this]()
+            [this, fromDesktop]()
             {
-                if (m_activeMain)
+                m_quickLookOpen.store(false);
+                DesktopQuickLookService::Instance().OnQuickLookHidden();
+                if (!fromDesktop && m_activeMain)
                 {
                     auto mainImpl = winrt::get_self<winrt::Founder::implementation::MainWindow>(m_activeMain);
                     mainImpl->RestoreViewFocus();
                 }
             },
             originRect);
+    }
+
+    void WindowManager::BringQuickLookToForeground()
+    {
+        if (!IsQuickLookOpen() || !m_quickLook) return;
+        HWND hwnd = nullptr;
+        if (auto native = m_quickLook.try_as<::IWindowNative>())
+            native->get_WindowHandle(&hwnd);
+        if (!hwnd) return;
+        m_quickLookHwnd.store(hwnd);
+        ShowWindow(hwnd, IsIconic(hwnd) ? SW_RESTORE : SW_SHOWNORMAL);
+
+        // A background-resident process has no foreground rights; attach to the foreground thread input.
+        HWND fg = GetForegroundWindow();
+        DWORD fgThread = fg ? GetWindowThreadProcessId(fg, nullptr) : 0;
+        DWORD thisThread = GetCurrentThreadId();
+        bool attached = false;
+        if (fgThread && fgThread != thisThread)
+            attached = AttachThreadInput(thisThread, fgThread, TRUE) != FALSE;
+        BringWindowToTop(hwnd);
+        SetForegroundWindow(hwnd);
+        if (attached)
+            AttachThreadInput(thisThread, fgThread, FALSE);
+
+        // Fallback if Windows still denied foreground activation from a background process.
+        if (GetForegroundWindow() != hwnd)
+        {
+            SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW);
+            SetWindowPos(hwnd, HWND_NOTOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW);
+            SetForegroundWindow(hwnd);
+        }
+        m_quickLook.Activate();
+        SetFocus(hwnd);
     }
 
     void WindowManager::UpdateQuickLookIfOpen(std::wstring const& filePath)
@@ -287,6 +522,7 @@ namespace FounderCore
 
     void WindowManager::CloseQuickLook()
     {
+        m_quickLookOpen.store(false);
         if (IsQuickLookOpen())
         {
             auto impl = winrt::get_self<winrt::Founder::implementation::QuickLookWindow>(m_quickLook);

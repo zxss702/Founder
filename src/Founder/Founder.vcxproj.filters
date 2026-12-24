@@ -46,6 +46,7 @@
     <ClInclude Include="Services\Win11ContextMenuService.h"><Filter>Services</Filter></ClInclude>
     <ClInclude Include="Services\OfficePreviewParser.h"><Filter>Services</Filter></ClInclude>
     <ClInclude Include="Services\ZipService.h"><Filter>Services</Filter></ClInclude>
+    <ClInclude Include="Services\DesktopQuickLookService.h"><Filter>Services</Filter></ClInclude>
     <ClInclude Include="Services\WindowManager.h"><Filter>Services</Filter></ClInclude>
   </ItemGroup>
   <ItemGroup>
@@ -67,6 +68,7 @@
     <ClCompile Include="Services\Win11ContextMenuService.cpp"><Filter>Services</Filter></ClCompile>
     <ClCompile Include="Services\OfficePreviewParser.cpp"><Filter>Services</Filter></ClCompile>
     <ClCompile Include="Services\ZipService.cpp"><Filter>Services</Filter></ClCompile>
+    <ClCompile Include="Services\DesktopQuickLookService.cpp"><Filter>Services</Filter></ClCompile>
     <ClCompile Include="Services\WindowManager.cpp"><Filter>Services</Filter></ClCompile>
   </ItemGroup>
 </Project>

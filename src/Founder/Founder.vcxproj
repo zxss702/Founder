@@ -157,6 +157,7 @@
     <ClInclude Include="Services\Win11ContextMenuService.h" />
     <ClInclude Include="Services\OfficePreviewParser.h" />
     <ClInclude Include="Services\ZipService.h" />
+    <ClInclude Include="Services\DesktopQuickLookService.h" />
   </ItemGroup>
   <ItemGroup>
     <ClCompile Include="pch.cpp">
@@ -198,6 +199,7 @@
     <ClCompile Include="Services\Win11ContextMenuService.cpp" />
     <ClCompile Include="Services\OfficePreviewParser.cpp" />
     <ClCompile Include="Services\ZipService.cpp" />
+    <ClCompile Include="Services\DesktopQuickLookService.cpp" />
     <ClCompile Include="$(GeneratedFilesDir)module.g.cpp" />
   </ItemGroup>
   <Import Project="$(VCTargetsPath)\Microsoft.Cpp.targets" />

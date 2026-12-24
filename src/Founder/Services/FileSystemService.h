@@ -112,6 +112,10 @@ namespace FounderCore
         static bool DuplicateItems(HWND hwnd, std::vector<std::wstring> const& paths);
         static bool CreateAliasShortcut(std::wstring const& targetPath, std::wstring& outCreatedPath);
         static bool EjectVolume(std::wstring const& driveRoot);
+        // Native disk image mounting (.iso / .img / .vhd / .vhdx) via virtdisk.dll
+        static bool IsMountableDiskImage(std::wstring const& path);
+        // Mounts (or finds the existing mount of) a disk image; returns drive root like L"E:\\" or empty. Call on a background thread.
+        static std::wstring MountDiskImageAndGetDriveRoot(std::wstring const& imagePath);
         static ItemCapabilities GetItemCapabilities(std::wstring const& path);
         static bool CompressToZip(std::vector<std::wstring> const& paths, std::wstring const& parentDir);
         static bool ExtractZip(std::wstring const& zipPath);

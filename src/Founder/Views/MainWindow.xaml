@@ -620,6 +620,8 @@
                     <ListView x:Name="GalleryFilmstrip"
                               Grid.Row="1"
                               SelectionMode="Single"
+                              CanDragItems="True"
+                              DragItemsStarting="OnItemsDragStarting"
                               SelectionChanged="OnGallerySelectionChanged"
                               DoubleTapped="OnItemDoubleTapped"
                               RightTapped="OnItemRightTapped"
@@ -640,7 +642,8 @@
                         </ListView.ItemsPanel>
                         <ListView.ItemTemplate>
                             <DataTemplate x:DataType="local:FileItem">
-                                <Grid Width="68" Height="68" Padding="4" ToolTipService.ToolTip="{x:Bind Name, Mode=OneWay}">
+                                <Grid Width="68" Height="68" Padding="4" ToolTipService.ToolTip="{x:Bind Name, Mode=OneWay}" AllowDrop="True" DragOver="OnItemDragOver" DragLeave="OnItemDragLeave" Drop="OnItemDrop">
+                                    <Border Background="{ThemeResource FinderDropTargetBg}" CornerRadius="6" Opacity="{x:Bind DropTargetOpacity, Mode=OneWay}" IsHitTestVisible="False" />
                                     <FontIcon Glyph="{x:Bind IconGlyph, Mode=OneWay}" Visibility="{x:Bind FallbackIconVisibility, Mode=OneWay}" FontSize="32" Foreground="{ThemeResource AccentTextFillColorPrimaryBrush}" HorizontalAlignment="Center" VerticalAlignment="Center" />
                                     <Image Source="{x:Bind Thumbnail, Mode=OneWay}" Visibility="{x:Bind ThumbnailVisibility, Mode=OneWay}" Stretch="Uniform" />
                                 </Grid>

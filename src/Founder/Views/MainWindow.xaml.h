@@ -83,7 +83,7 @@ namespace winrt::Founder::implementation
         void OnTagsDragCompleted(winrt::Microsoft::UI::Xaml::Controls::ListViewBase const&, winrt::Microsoft::UI::Xaml::Controls::DragItemsCompletedEventArgs const& e);
         void OnTagsDragOver(winrt::Windows::Foundation::IInspectable const&, winrt::Microsoft::UI::Xaml::DragEventArgs const& e);
         void OnTagsDragLeave(winrt::Windows::Foundation::IInspectable const&, winrt::Microsoft::UI::Xaml::DragEventArgs const& e);
-        void OnTagsDrop(winrt::Windows::Foundation::IInspectable const&, winrt::Microsoft::UI::Xaml::DragEventArgs const& e);
+        winrt::fire_and_forget OnTagsDrop(winrt::Windows::Foundation::IInspectable const&, winrt::Microsoft::UI::Xaml::DragEventArgs const& e);
         void OnSidebarItemRightTapped(winrt::Windows::Foundation::IInspectable const& sender, winrt::Microsoft::UI::Xaml::Input::RightTappedRoutedEventArgs const& e);
 
         void OnSplitterPointerPressed(winrt::Windows::Foundation::IInspectable const&, winrt::Microsoft::UI::Xaml::Input::PointerRoutedEventArgs const& e);
@@ -147,7 +147,7 @@ namespace winrt::Founder::implementation
         TabState& CurrentTab();
         winrt::Founder::FileItem GetPrimarySelectedItem();
         std::wstring GetFriendlyTitle(std::wstring const& path) const;
-        void UpdateTitleBarLayout();
+        void UpdateTitleBarLayout(bool forceRegions = false);
         void PopulateItems(std::wstring const& dirPath, std::vector<::FounderCore::FileEntry> entries, std::wstring const& selectFile = L"", bool forceFullReload = false);
         void DiffItemsInPlace(std::vector<::FounderCore::FileEntry> const& entries, std::wstring const& selectFile);
         void SortEntries(std::vector<::FounderCore::FileEntry>& entries) const;
@@ -173,6 +173,14 @@ namespace winrt::Founder::implementation
         void EnsureChildCursorSubclass();
         std::optional<RECT> GetPrimarySelectedItemScreenRect();
         bool IsSameFolderDrag(std::vector<std::wstring> const& srcPaths, std::wstring const& destFolder) const;
+        void StartRecycleBinWatcher();
+        void StopRecycleBinWatcher();
+        void StartRecycleBinFsWatcher();
+        void StopRecycleBinFsWatcher();
+        void SnapshotRecycleBinState();
+        void RefreshRecycleBinIfChangedOnActivate();
+        void RunDeleteToRecycleBinAsync(std::vector<std::wstring> paths);
+        void RunCopyOrMoveAsync(std::vector<std::wstring> srcPaths, std::wstring destFolder, bool isMove, bool recordUndo = true);
         void RefreshAlternateRowStripes();
         void RebuildSidebar();
         void EjectDriveAsync(std::wstring const& driveRoot);
@@ -243,13 +251,24 @@ namespace winrt::Founder::implementation
         void FlushPendingThumbnails();
         size_t m_settingsSubId{ 0 };
         ::FounderCore::DirectoryWatcher m_watcher;
+        ULONG m_recycleBinNotifyId{ 0 };
+        // Kernel-level watcher on X:\$Recycle.Bin\<SID> of every fixed drive.
+        std::thread m_recycleBinFsThread;
+        HANDLE m_recycleBinFsStopEvent{ nullptr };
+        std::atomic<bool> m_recycleBinFsRunning{ false };
+        int64_t m_recycleBinSnapshotItems{ -1 };
+        int64_t m_recycleBinSnapshotBytes{ -1 };
         std::atomic<bool> m_cancelSearch{ false };
         std::wstring m_selectedMillerPath;
         HWND m_hwnd{ nullptr };
 
-        // Guard layout updates against feedback loops
+        // Guard layout updates against feedback loops and teardown after Closed
+        bool m_isClosing{ false };
+        winrt::event_token m_sizeChangedToken{};
+        winrt::event_token m_layoutUpdatedToken{};
         double m_lastTitleBarWidth{ -1.0 };
         double m_lastTitleBarScale{ -1.0 };
+        double m_lastTitleBarSidebarWidth{ -1.0 };
 
         // Resizable sidebar & list column splitter state
         HWND m_childBridgeHwnd{ nullptr };

@@ -1,5 +1,7 @@
 #include "pch.h"
 #include <Dbt.h>
+#include <sddl.h>
+#include <memory>
 #include "MainWindow.xaml.h"
 #include "ResizeGrip.h"
 #include <winrt/Windows.Storage.h>
@@ -33,6 +35,9 @@ namespace winrt::Founder::implementation
     {
         constexpr UINT_PTR kMainMinSizeSubclassId = 0x4D41494E;
         constexpr UINT_PTR kDeviceChangeTimerId = 0x564F4C53;
+        constexpr UINT kRecycleBinNotifyMsg = WM_APP + 0x42;
+constexpr UINT kRecycleBinFsChangedMsg = WM_APP + 0x43;
+        constexpr UINT_PTR kRecycleBinRefreshTimerId = 0x5242494E;
 
         Windows::UI::Color ParseHexColor(std::wstring const& hex)
         {
@@ -151,10 +156,13 @@ namespace winrt::Founder::implementation
             {
                 co_await winrt::resume_background();
                 auto storageVec = single_threaded_vector<Windows::Storage::IStorageItem>();
-                for (auto const& p : paths)
+                for (auto const& raw : paths)
                 {
                     try
                     {
+                        std::wstring p = raw;
+                        std::replace(p.begin(), p.end(), L'/', L'\\');
+                        while (p.size() > 3 && p.back() == L'\\') p.pop_back();
                         DWORD attr = GetFileAttributesW(p.c_str());
                         if (attr == INVALID_FILE_ATTRIBUTES) continue;
                         if (attr & FILE_ATTRIBUTE_DIRECTORY)
@@ -229,20 +237,82 @@ namespace winrt::Founder::implementation
         {
             SetTimer(hwnd, kDeviceChangeTimerId, 300, nullptr);
         }
+        if (msg == kRecycleBinNotifyMsg && self && !self->m_isClosing)
+        {
+            PIDLIST_ABSOLUTE* ppidl = nullptr;
+            LONG lEvent = 0;
+            HANDLE hLock = SHChangeNotification_Lock(reinterpret_cast<HANDLE>(wParam), static_cast<DWORD>(lParam), &ppidl, &lEvent);
+            if (hLock)
+                SHChangeNotification_Unlock(hLock);
+            constexpr LONG kRelevantBinEvents =
+                SHCNE_CREATE | SHCNE_DELETE | SHCNE_RENAMEITEM |
+                SHCNE_UPDATEDIR | SHCNE_UPDATEITEM | SHCNE_RMDIR |
+                SHCNE_MKDIR | SHCNE_RENAMEFOLDER;
+            if (lEvent == 0 || (lEvent & kRelevantBinEvents) != 0)
+            {
+                SetTimer(hwnd, kRecycleBinRefreshTimerId, 150, nullptr);
+            }
+            return 0;
+        }
+        if (msg == kRecycleBinFsChangedMsg && self && !self->m_isClosing)
+        {
+            // Posted by the $Recycle.Bin kernel watcher thread.
+            SetTimer(hwnd, kRecycleBinRefreshTimerId, 150, nullptr);
+            return 0;
+        }
+        if (msg == WM_ACTIVATE && self && !self->m_isClosing && LOWORD(wParam) != WA_INACTIVE)
+        {
+            auto weakThis = self->get_weak();
+            self->DispatcherQueue().TryEnqueue([weakThis]()
+            {
+                if (auto strong = weakThis.get())
+                    strong->RefreshRecycleBinIfChangedOnActivate();
+            });
+        }
+        if (msg == WM_TIMER && wParam == kRecycleBinRefreshTimerId && self)
+        {
+            KillTimer(hwnd, kRecycleBinRefreshTimerId);
+            if (!self->m_isClosing)
+            {
+                auto weakThis = self->get_weak();
+                self->DispatcherQueue().TryEnqueue([weakThis]()
+                {
+                    if (auto strong = weakThis.get())
+                    {
+                        if (!strong->m_isClosing && strong->CurrentTab().currentPath == L"founder://recyclebin")
+                        {
+                            strong->SnapshotRecycleBinState();
+                            strong->RefreshCurrentDirectory(L"", true);
+                        }
+                    }
+                });
+            }
+            return 0;
+        }
         if (msg == WM_TIMER && wParam == kDeviceChangeTimerId && self)
         {
             KillTimer(hwnd, kDeviceChangeTimerId);
-            self->DispatcherQueue().TryEnqueue([self]()
+            if (!self->m_isClosing)
             {
-                self->RebuildSidebar();
-                if (self->CurrentTab().currentPath == L"THIS_PC")
-                    self->RefreshCurrentDirectory(L"", true);
-            });
+                auto weakThis = self->get_weak();
+                self->DispatcherQueue().TryEnqueue([weakThis]()
+                {
+                    if (auto strong = weakThis.get())
+                    {
+                        if (strong->m_isClosing) return;
+                        strong->RebuildSidebar();
+                        if (strong->CurrentTab().currentPath == L"THIS_PC")
+                            strong->RefreshCurrentDirectory(L"", true);
+                    }
+                });
+            }
             return 0;
         }
         if (msg == WM_NCDESTROY)
         {
             KillTimer(hwnd, kDeviceChangeTimerId);
+            KillTimer(hwnd, kRecycleBinRefreshTimerId);
+            if (self) self->StopRecycleBinWatcher();
             RemoveWindowSubclass(hwnd, MainMinSizeSubclassProc, uIdSubclass);
         }
         return DefSubclassProc(hwnd, msg, wParam, lParam);
@@ -298,7 +368,10 @@ namespace winrt::Founder::implementation
 
         // Full-height Mica backdrop so left Sidebar has genuine Windows 11 Mica translucency
         ExtendsContentIntoTitleBar(true);
-        SetTitleBar(TitleBarDragRegion());
+        // NOTE: Do NOT call SetTitleBar here. SetTitleBar and explicit
+        // NonClientRegionKind::Caption rects both own the drag region and fight each other.
+        // UpdateTitleBarLayout() declares the whole 48px top strip as Caption and punches
+        // out only the individual interactive controls via Passthrough rects.
 
         if (Microsoft::UI::Composition::SystemBackdrops::MicaController::IsSupported())
         {
@@ -356,9 +429,23 @@ namespace winrt::Founder::implementation
             UpdateTitleBarLayout();
         });
 
-        RootGrid().SizeChanged([this](auto&&, SizeChangedEventArgs const&)
+        auto weakForTitleBar = get_weak();
+        m_sizeChangedToken = RootGrid().SizeChanged([weakForTitleBar](auto&&, SizeChangedEventArgs const&)
         {
-            UpdateTitleBarLayout();
+            if (auto strong = weakForTitleBar.get())
+            {
+                if (!strong->m_isClosing) strong->UpdateTitleBarLayout();
+            }
+        });
+
+        // Re-punch passthrough holes whenever toolbar controls move or appear/disappear
+        // (sidebar resize, SearchBox open/close, responsive folding, Maximize/Restore, DPI).
+        m_layoutUpdatedToken = RootGrid().LayoutUpdated([weakForTitleBar](auto&&, auto&&)
+        {
+            if (auto strong = weakForTitleBar.get())
+            {
+                if (!strong->m_isClosing) strong->UpdateTitleBarLayout(true);
+            }
         });
 
         ViewsHost().SizeChanged([this](auto&&, SizeChangedEventArgs const& args)
@@ -423,7 +510,31 @@ namespace winrt::Founder::implementation
 
         Closed([this](auto&&, auto&&)
         {
+            m_isClosing = true;
+            try
+            {
+                if (auto root = RootGrid())
+                {
+                    if (m_layoutUpdatedToken.value != 0)
+                    {
+                        root.LayoutUpdated(m_layoutUpdatedToken);
+                        m_layoutUpdatedToken = {};
+                    }
+                    if (m_sizeChangedToken.value != 0)
+                    {
+                        root.SizeChanged(m_sizeChangedToken);
+                        m_sizeChangedToken = {};
+                    }
+                }
+            }
+            catch (...) {}
+            if (m_childBridgeHwnd)
+            {
+                RemoveWindowSubclass(m_childBridgeHwnd, ChildCursorSubclassProc, kMainMinSizeSubclassId + 1);
+                m_childBridgeHwnd = nullptr;
+            }
             m_watcher.Stop();
+            StopRecycleBinWatcher();
             m_cancelSearch.store(true);
             if (m_hwnd)
             {
@@ -489,7 +600,14 @@ namespace winrt::Founder::implementation
 
     MainWindow::~MainWindow()
     {
+        m_isClosing = true;
         m_watcher.Stop();
+        StopRecycleBinWatcher();
+        if (m_childBridgeHwnd)
+        {
+            RemoveWindowSubclass(m_childBridgeHwnd, ChildCursorSubclassProc, kMainMinSizeSubclassId + 1);
+            m_childBridgeHwnd = nullptr;
+        }
         if (m_hwnd)
         {
             RemoveWindowSubclass(m_hwnd, MainMinSizeSubclassProc, kMainMinSizeSubclassId);
@@ -518,18 +636,24 @@ namespace winrt::Founder::implementation
         catch (...) {}
     }
 
-    void MainWindow::UpdateTitleBarLayout()
+    void MainWindow::UpdateTitleBarLayout(bool forceRegions)
     {
-        if (!RootGrid().XamlRoot()) return;
+        if (m_isClosing || !m_hwnd) return;
+        auto root = RootGrid();
+        if (!root || !root.XamlRoot()) return;
         double scale = RootGrid().XamlRoot().RasterizationScale();
         double width = RootGrid().ActualWidth();
         if (scale <= 0.0 || width <= 0.0) return;
 
         // Guard against feedback loops: only update when dimensions or DPI actually changed
-        if (std::abs(width - m_lastTitleBarWidth) < 0.5 && std::abs(scale - m_lastTitleBarScale) < 0.01)
+        double sidebarW = SidebarColumn().ActualWidth();
+        if (!forceRegions &&
+            std::abs(width - m_lastTitleBarWidth) < 0.5 && std::abs(scale - m_lastTitleBarScale) < 0.01 &&
+            std::abs(sidebarW - m_lastTitleBarSidebarWidth) < 0.5)
             return;
         m_lastTitleBarWidth = width;
         m_lastTitleBarScale = scale;
+        m_lastTitleBarSidebarWidth = sidebarW;
 
         auto appWin = AppWindow();
         auto titleBar = appWin.TitleBar();
@@ -537,7 +661,9 @@ namespace winrt::Founder::implementation
         // Reserve strict right caption-button spacer so SearchBox NEVER overlaps Minimize/Maximize/Close at ANY width
         double rightInsetDip = static_cast<double>(titleBar.RightInset()) / scale;
         double spacerDip = std::max(138.0, rightInsetDip + 6.0);
-        CaptionButtonsSpacerCol().Width(GridLengthHelper::FromPixels(spacerDip));
+        auto spacerCur = CaptionButtonsSpacerCol().Width();
+        if (spacerCur.GridUnitType != GridUnitType::Pixel || std::abs(spacerCur.Value - spacerDip) > 0.1)
+            CaptionButtonsSpacerCol().Width(GridLengthHelper::FromPixels(spacerDip));
 
         double mainPaneW = std::max(200.0, width - SidebarColumn().ActualWidth());
         double usableToolbarW = std::max(120.0, mainPaneW - spacerDip - 12.0);
@@ -561,44 +687,78 @@ namespace winrt::Founder::implementation
             SearchBox().Width(searchW);
         }
 
-        // Configure NonClient passthrough rects ONLY for interactive buttons & SearchBox.
-        // Folder title text & ALL empty top-bar pixels remain 100% draggable!
+        // Drag regions: the ENTIRE 48px top strip (sidebar header column included) from x = 0
+        // up to the left edge of the Minimize caption button is native HTCAPTION, so dragging
+        // and double-click Maximize/Restore work on every empty top-bar pixel.
+        // Only the individual visible interactive controls are punched out as Passthrough.
+        // Never punch out a parent container (e.g. ToolbarRightControls): that would swallow
+        // the gaps between buttons and make them non-draggable.
         try
         {
             auto nonClient = InputNonClientPointerSource::GetForWindowId(appWin.Id());
             std::vector<Windows::Graphics::RectInt32> passthrough;
 
+            int32_t rightInsetPx = static_cast<int32_t>(std::ceil(rightInsetDip * scale));
+            int32_t windowWpx = static_cast<int32_t>(std::floor(width * scale));
+            int32_t captionW = std::max<int32_t>(0, windowWpx - rightInsetPx);
+            int32_t captionH = static_cast<int32_t>(std::ceil(48.0 * scale));
+
+            auto isEffectivelyVisible = [](FrameworkElement const& el) -> bool
+            {
+                DependencyObject node = el;
+                while (node)
+                {
+                    if (auto fe = node.try_as<FrameworkElement>())
+                    {
+                        if (fe.Visibility() != Visibility::Visible) return false;
+                    }
+                    node = Media::VisualTreeHelper::GetParent(node);
+                }
+                return true;
+            };
+
             auto addElementRect = [&](FrameworkElement const& el)
             {
-                if (!el || el.Visibility() != Visibility::Visible || el.ActualWidth() <= 0 || el.ActualHeight() <= 0)
+                if (!el || !isEffectivelyVisible(el) || el.ActualWidth() <= 0 || el.ActualHeight() <= 0)
                     return;
                 auto transform = el.TransformToVisual(nullptr);
-                auto pt = transform.TransformPoint({ 0, 0 });
-                Windows::Graphics::RectInt32 r;
-                r.X = static_cast<int32_t>(std::floor(pt.X * scale));
-                r.Y = static_cast<int32_t>(std::floor(pt.Y * scale));
-                r.Width = static_cast<int32_t>(std::ceil(el.ActualWidth() * scale));
-                r.Height = static_cast<int32_t>(std::ceil(el.ActualHeight() * scale));
-                passthrough.push_back(r);
+                auto tl = transform.TransformPoint({ 0, 0 });
+                auto br = transform.TransformPoint({ static_cast<float>(el.ActualWidth()), static_cast<float>(el.ActualHeight()) });
+                int32_t left = static_cast<int32_t>(std::floor(std::min(tl.X, br.X) * scale));
+                int32_t top = static_cast<int32_t>(std::floor(std::min(tl.Y, br.Y) * scale));
+                int32_t right = static_cast<int32_t>(std::ceil(std::max(tl.X, br.X) * scale));
+                int32_t bottom = static_cast<int32_t>(std::ceil(std::max(tl.Y, br.Y) * scale));
+                // Clip to the caption strip; controls fully outside it need no hole.
+                left = std::max<int32_t>(left, 0);
+                top = std::max<int32_t>(top, 0);
+                right = std::min<int32_t>(right, captionW);
+                bottom = std::min<int32_t>(bottom, captionH);
+                if (right <= left || bottom <= top) return;
+                passthrough.push_back({ left, top, right - left, bottom - top });
             };
 
             EnsureChildCursorSubclass();
 
             addElementRect(BackBtn());
             addElementRect(ForwardBtn());
-            addElementRect(ToolbarRightControls());
+            addElementRect(ViewCompactBtn());
+            addElementRect(ViewSegmentedContainer()); // tight segmented pill
+            addElementRect(SortBtn());
+            addElementRect(TagBtn());
+            addElementRect(MoreBtn());
+            addElementRect(SearchToggleBtn());
+            addElementRect(SearchBox());
+            addElementRect(SidebarSplitter()); // narrow resize grip straddling the sidebar edge
 
-            // Explicitly declare entire 48px topbar (minus right caption buttons) as native HTCAPTION
-            // so dragging AND double-clicking ANY empty topbar space toggles Maximize/Restore natively!
-            int32_t rightInsetPx = static_cast<int32_t>(std::ceil(rightInsetDip * scale));
-            int32_t captionW = std::max<int32_t>(0, static_cast<int32_t>(std::floor(width * scale)) - rightInsetPx);
-            int32_t captionH = static_cast<int32_t>(std::ceil(48.0 * scale));
             std::vector<Windows::Graphics::RectInt32> captionRects;
             if (captionW > 0 && captionH > 0)
                 captionRects.push_back({ 0, 0, captionW, captionH });
 
             nonClient.SetRegionRects(NonClientRegionKind::Caption, captionRects);
-            nonClient.SetRegionRects(NonClientRegionKind::Passthrough, passthrough);
+            if (passthrough.empty())
+                nonClient.ClearRegionRects(NonClientRegionKind::Passthrough);
+            else
+                nonClient.SetRegionRects(NonClientRegionKind::Passthrough, passthrough);
         }
         catch (...) {}
     }
@@ -696,6 +856,312 @@ namespace winrt::Founder::implementation
                     strong->RefreshCurrentDirectory(L"", false);
             });
         });
+
+        if (path == L"founder://recyclebin")
+            StartRecycleBinWatcher();
+        else
+            StopRecycleBinWatcher();
+    }
+
+    void MainWindow::StartRecycleBinWatcher()
+    {
+        StopRecycleBinWatcher();
+        if (!m_hwnd || m_isClosing) return;
+        PIDLIST_ABSOLUTE pidl = nullptr;
+        if (SUCCEEDED(SHGetKnownFolderIDList(FOLDERID_RecycleBinFolder, 0, nullptr, &pidl)) && pidl)
+        {
+            SHChangeNotifyEntry entry{};
+            entry.pidl = pidl;
+            entry.fRecursive = TRUE;
+            m_recycleBinNotifyId = SHChangeNotifyRegister(
+                m_hwnd,
+                SHCNRF_ShellLevel | SHCNRF_InterruptLevel | SHCNRF_NewDelivery,
+                SHCNE_ALLEVENTS,
+                kRecycleBinNotifyMsg,
+                1,
+                &entry);
+            CoTaskMemFree(pidl);
+        }
+        // Belt and suspenders: Explorer moving desktop files to the Recycle Bin often does
+        // not deliver SHChangeNotify scoped to FOLDERID_RecycleBinFolder, so also watch the
+        // real $Recycle.Bin\<SID> folders at the kernel level.
+        StartRecycleBinFsWatcher();
+        SnapshotRecycleBinState();
+    }
+
+    namespace
+    {
+        std::wstring CurrentUserSidString()
+        {
+            std::wstring sid;
+            HANDLE token = nullptr;
+            if (!OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &token)) return sid;
+            DWORD len = 0;
+            GetTokenInformation(token, TokenUser, nullptr, 0, &len);
+            if (len > 0)
+            {
+                std::vector<uint8_t> buf(len);
+                if (GetTokenInformation(token, TokenUser, buf.data(), len, &len))
+                {
+                    auto* tu = reinterpret_cast<TOKEN_USER*>(buf.data());
+                    LPWSTR str = nullptr;
+                    if (ConvertSidToStringSidW(tu->User.Sid, &str) && str)
+                    {
+                        sid = str;
+                        LocalFree(str);
+                    }
+                }
+            }
+            CloseHandle(token);
+            return sid;
+        }
+
+        std::vector<std::wstring> CurrentUserRecycleBinDirs()
+        {
+            std::vector<std::wstring> dirs;
+            std::wstring sid = CurrentUserSidString();
+            if (sid.empty()) return dirs;
+            DWORD mask = GetLogicalDrives();
+            for (int i = 0; i < 26; ++i)
+            {
+                if ((mask & (1u << i)) == 0) continue;
+                wchar_t root[4] = { static_cast<wchar_t>(L'A' + i), L':', L'\\', 0 };
+                if (GetDriveTypeW(root) != DRIVE_FIXED) continue;
+                std::wstring dir = std::wstring(root) + L"$Recycle.Bin\\" + sid;
+                DWORD attrs = GetFileAttributesW(dir.c_str());
+                if (attrs != INVALID_FILE_ATTRIBUTES && (attrs & FILE_ATTRIBUTE_DIRECTORY))
+                    dirs.push_back(dir);
+            }
+            return dirs;
+        }
+
+        bool QueryRecycleBinState(int64_t& items, int64_t& bytes)
+        {
+            SHQUERYRBINFO info{};
+            info.cbSize = sizeof(info);
+            if (FAILED(SHQueryRecycleBinW(nullptr, &info))) return false;
+            items = info.i64NumItems;
+            bytes = info.i64Size;
+            return true;
+        }
+    }
+
+    void MainWindow::StartRecycleBinFsWatcher()
+    {
+        StopRecycleBinFsWatcher();
+        if (!m_hwnd || m_isClosing) return;
+        auto dirs = CurrentUserRecycleBinDirs();
+        if (dirs.empty()) return;
+
+        m_recycleBinFsStopEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+        if (!m_recycleBinFsStopEvent) return;
+        m_recycleBinFsRunning.store(true);
+        HWND hwnd = m_hwnd;
+        HANDLE stopEvent = m_recycleBinFsStopEvent;
+
+        m_recycleBinFsThread = std::thread([dirs, hwnd, stopEvent]()
+        {
+            struct WatchSlot
+            {
+                HANDLE dir{ INVALID_HANDLE_VALUE };
+                HANDLE ioEvent{ nullptr };
+                OVERLAPPED ov{};
+                alignas(DWORD) uint8_t buffer[16384];
+                bool pending{ false };
+            };
+            constexpr DWORD kFilter =
+                FILE_NOTIFY_CHANGE_FILE_NAME |
+                FILE_NOTIFY_CHANGE_DIR_NAME |
+                FILE_NOTIFY_CHANGE_LAST_WRITE;
+
+            std::vector<std::unique_ptr<WatchSlot>> slots;
+            for (auto const& d : dirs)
+            {
+                auto slot = std::make_unique<WatchSlot>();
+                slot->dir = CreateFileW(d.c_str(), FILE_LIST_DIRECTORY,
+                    FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                    nullptr, OPEN_EXISTING,
+                    FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OVERLAPPED, nullptr);
+                if (slot->dir == INVALID_HANDLE_VALUE) continue;
+                slot->ioEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+                if (!slot->ioEvent) { CloseHandle(slot->dir); continue; }
+                slots.push_back(std::move(slot));
+            }
+
+            auto arm = [&](WatchSlot& s) -> bool
+            {
+                ResetEvent(s.ioEvent);
+                ZeroMemory(&s.ov, sizeof(s.ov));
+                s.ov.hEvent = s.ioEvent;
+                s.pending = ReadDirectoryChangesW(s.dir, s.buffer, sizeof(s.buffer), FALSE, kFilter, nullptr, &s.ov, nullptr) != FALSE;
+                return s.pending;
+            };
+
+            for (auto& s : slots) arm(*s);
+
+            while (!slots.empty() && WaitForSingleObject(stopEvent, 0) != WAIT_OBJECT_0)
+            {
+                std::vector<HANDLE> handles;
+                handles.push_back(stopEvent);
+                std::vector<size_t> indexMap;
+                for (size_t i = 0; i < slots.size(); ++i)
+                {
+                    if (!slots[i]->pending) continue;
+                    handles.push_back(slots[i]->ioEvent);
+                    indexMap.push_back(i);
+                }
+                if (indexMap.empty()) break;
+
+                DWORD w = WaitForMultipleObjects(static_cast<DWORD>(handles.size()), handles.data(), FALSE, INFINITE);
+                if (w == WAIT_OBJECT_0) break;
+                if (w <= WAIT_OBJECT_0 || w >= WAIT_OBJECT_0 + handles.size()) break;
+
+                size_t idx = indexMap[w - WAIT_OBJECT_0 - 1];
+                auto& s = *slots[idx];
+                DWORD bytes = 0;
+                BOOL ok = GetOverlappedResult(s.dir, &s.ov, &bytes, FALSE);
+                s.pending = false;
+
+                bool relevant = false;
+                if (!ok || bytes == 0)
+                {
+                    // Buffer overflow: something changed but details were lost.
+                    relevant = ok ? true : false;
+                }
+                else
+                {
+                    auto* info = reinterpret_cast<FILE_NOTIFY_INFORMATION*>(s.buffer);
+                    while (true)
+                    {
+                        std::wstring name(info->FileName, info->FileNameLength / sizeof(wchar_t));
+                        if (name.size() >= 2 && name[0] == L'$' && (name[1] == L'I' || name[1] == L'i' || name[1] == L'R' || name[1] == L'r'))
+                        {
+                            relevant = true;
+                            break;
+                        }
+                        if (info->NextEntryOffset == 0) break;
+                        info = reinterpret_cast<FILE_NOTIFY_INFORMATION*>(reinterpret_cast<uint8_t*>(info) + info->NextEntryOffset);
+                    }
+                }
+
+                if (relevant && WaitForSingleObject(stopEvent, 0) != WAIT_OBJECT_0)
+                    PostMessageW(hwnd, kRecycleBinFsChangedMsg, 0, 0);
+
+                if (!arm(s))
+                {
+                    // Directory became unavailable; drop this slot.
+                    CancelIo(s.dir);
+                    CloseHandle(s.dir);
+                    CloseHandle(s.ioEvent);
+                    slots.erase(slots.begin() + idx);
+                }
+            }
+
+            for (auto& s : slots)
+            {
+                if (s->pending)
+                {
+                    CancelIo(s->dir);
+                    DWORD bytes = 0;
+                    GetOverlappedResult(s->dir, &s->ov, &bytes, TRUE);
+                }
+                CloseHandle(s->dir);
+                CloseHandle(s->ioEvent);
+            }
+        });
+    }
+
+    void MainWindow::StopRecycleBinFsWatcher()
+    {
+        m_recycleBinFsRunning.store(false);
+        if (m_recycleBinFsStopEvent) SetEvent(m_recycleBinFsStopEvent);
+        if (m_recycleBinFsThread.joinable()) m_recycleBinFsThread.join();
+        if (m_recycleBinFsStopEvent)
+        {
+            CloseHandle(m_recycleBinFsStopEvent);
+            m_recycleBinFsStopEvent = nullptr;
+        }
+    }
+
+    void MainWindow::SnapshotRecycleBinState()
+    {
+        int64_t items = -1, bytes = -1;
+        if (QueryRecycleBinState(items, bytes))
+        {
+            m_recycleBinSnapshotItems = items;
+            m_recycleBinSnapshotBytes = bytes;
+        }
+    }
+
+    void MainWindow::RefreshRecycleBinIfChangedOnActivate()
+    {
+        if (m_isClosing || m_tabs.empty()) return;
+        if (CurrentTab().currentPath != L"founder://recyclebin") return;
+        int64_t items = -1, bytes = -1;
+        if (!QueryRecycleBinState(items, bytes)) return;
+        if (m_recycleBinSnapshotItems < 0 || items != m_recycleBinSnapshotItems || bytes != m_recycleBinSnapshotBytes)
+        {
+            m_recycleBinSnapshotItems = items;
+            m_recycleBinSnapshotBytes = bytes;
+            RefreshCurrentDirectory(L"", true);
+        }
+    }
+
+    void MainWindow::StopRecycleBinWatcher()
+    {
+        if (m_recycleBinNotifyId != 0)
+        {
+            SHChangeNotifyDeregister(m_recycleBinNotifyId);
+            m_recycleBinNotifyId = 0;
+        }
+        StopRecycleBinFsWatcher();
+        if (m_hwnd)
+        {
+            KillTimer(m_hwnd, kRecycleBinRefreshTimerId);
+        }
+    }
+
+    void MainWindow::RunDeleteToRecycleBinAsync(std::vector<std::wstring> paths)
+    {
+        if (paths.empty()) return;
+        HWND hwnd = GetHwnd();
+        auto dq = DispatcherQueue();
+        auto weakThis = get_weak();
+        std::thread([hwnd, dq, weakThis, paths = std::move(paths)]() mutable
+        {
+            ::FounderCore::FileSystemService::DeleteItems(hwnd, paths, false, true);
+            dq.TryEnqueue([weakThis]()
+            {
+                if (auto strong = weakThis.get())
+                {
+                    if (!strong->m_isClosing)
+                        strong->RefreshCurrentDirectory(L"", true);
+                }
+            });
+        }).detach();
+    }
+
+    void MainWindow::RunCopyOrMoveAsync(std::vector<std::wstring> srcPaths, std::wstring destFolder, bool isMove, bool recordUndo)
+    {
+        if (srcPaths.empty() || destFolder.empty()) return;
+        HWND hwnd = GetHwnd();
+        auto dq = DispatcherQueue();
+        auto weakThis = get_weak();
+        std::thread([hwnd, dq, weakThis, srcPaths = std::move(srcPaths), destFolder = std::move(destFolder), isMove, recordUndo]() mutable
+        {
+            HRESULT hrCom = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
+            bool shouldUninit = (hrCom == S_OK || hrCom == S_FALSE);
+            ::FounderCore::FileSystemService::CopyOrMoveItems(hwnd, srcPaths, destFolder, isMove, recordUndo);
+            if (shouldUninit) CoUninitialize();
+            dq.TryEnqueue([weakThis]()
+            {
+                if (auto strong = weakThis.get())
+                {
+                    if (!strong->m_isClosing)
+                        strong->RefreshCurrentDirectory(L"", true);
+                }
+            });
+        }).detach();
     }
 
     void MainWindow::RefreshCurrentDirectory(std::wstring const& selectFile, bool forceFullReload)
@@ -1389,6 +1855,8 @@ namespace winrt::Founder::implementation
 
         ListView lv;
         lv.SelectionMode(ListViewSelectionMode::Single);
+        lv.CanDragItems(true);
+        lv.DragItemsStarting({ this, &MainWindow::OnItemsDragStarting });
         lv.Padding({ 4, 6, 4, 6 });
         if (auto style = Application::Current().Resources().TryLookup(box_value(L"FinderListViewItemStyle")).try_as<Style>())
             lv.ItemContainerStyle(style);
@@ -1418,7 +1886,16 @@ namespace winrt::Founder::implementation
 
             Grid row;
             row.HorizontalAlignment(HorizontalAlignment::Stretch);
+            row.Background(SolidColorBrush(Windows::UI::Colors::Transparent()));
             row.Padding({ 8, 4, 8, 4 });
+            row.DataContext(fi);
+            if (e.isDirectory)
+            {
+                row.AllowDrop(true);
+                row.DragOver({ this, &MainWindow::OnItemDragOver });
+                row.DragLeave({ this, &MainWindow::OnItemDragLeave });
+                row.Drop({ this, &MainWindow::OnItemDrop });
+            }
             ColumnDefinition c0, c1, c2;
             c0.Width(GridLengthHelper::Auto());
             c1.Width(GridLengthHelper::FromValueAndType(1, GridUnitType::Star));
@@ -2034,6 +2511,7 @@ namespace winrt::Founder::implementation
         bool ShouldMoveByDefault(std::vector<std::wstring> const& srcPaths, std::wstring const& destFolder)
         {
             if ((GetKeyState(VK_CONTROL) & 0x8000) != 0) return false;
+            if ((GetKeyState(VK_SHIFT) & 0x8000) != 0) return true;
             if (!srcPaths.empty() && srcPaths.front().size() >= 2 && destFolder.size() >= 2 &&
                 srcPaths.front()[1] == L':' && destFolder[1] == L':')
             {
@@ -2041,6 +2519,33 @@ namespace winrt::Founder::implementation
                     return false;
             }
             return true;
+        }
+
+        Windows::ApplicationModel::DataTransfer::DataPackageOperation ResolveDropOperation(
+            Windows::ApplicationModel::DataTransfer::DataPackageOperation allowed,
+            bool wantMove)
+        {
+            using Op = Windows::ApplicationModel::DataTransfer::DataPackageOperation;
+            bool canMove = (allowed & Op::Move) != Op::None;
+            bool canCopy = (allowed & Op::Copy) != Op::None;
+            if (wantMove)
+            {
+                if (canMove) return Op::Move;
+                if (canCopy) return Op::Copy;
+                return Op::None;
+            }
+            if (canCopy) return Op::Copy;
+            if (canMove) return Op::Move;
+            return Op::None;
+        }
+
+        bool IsWritableDirectoryDropTarget(std::wstring const& path)
+        {
+            if (path.empty()) return false;
+            auto cap = ::FounderCore::FileSystemService::GetItemCapabilities(path);
+            if (cap.isVirtual || cap.isReadOnlyVolume) return false;
+            std::error_code ec;
+            return std::filesystem::is_directory(path, ec);
         }
 
         int HitTestListViewRow(ListView const& lv, int count, Windows::Foundation::Point const& pt, double& outLocalY, double& outRowH)
@@ -2518,12 +3023,12 @@ namespace winrt::Founder::implementation
             e.AcceptedOperation(Windows::ApplicationModel::DataTransfer::DataPackageOperation::Move);
             e.DragUIOverride().IsCaptionVisible(true);
             e.DragUIOverride().IsGlyphVisible(true);
-            e.DragUIOverride().Caption(::FounderCore::I18n::HTr(L"移动到 回收站", L"Move to Recycle Bin"));
+            e.DragUIOverride().Caption(::FounderCore::I18n::HTr(L"移到 回收站", L"Move to Recycle Bin"));
             e.Handled(true);
             return;
         }
 
-        if (locPath != L"THIS_PC" && locPath.rfind(L"founder://", 0) != 0 && std::filesystem::is_directory(locPath))
+        if (IsWritableDirectoryDropTarget(locPath))
         {
             if (!srcPaths.empty() && (IsSameFolderDrag(srcPaths, locPath) || IsSelfOrDescendantPath(srcPaths, locPath)))
             {
@@ -2533,15 +3038,23 @@ namespace winrt::Founder::implementation
                 e.Handled(true);
                 return;
             }
-            bool isMove = ShouldMoveByDefault(srcPaths, locPath);
+            bool wantMove = ShouldMoveByDefault(srcPaths, locPath);
+            auto op = ResolveDropOperation(e.AllowedOperations(), wantMove);
+            if (op == Windows::ApplicationModel::DataTransfer::DataPackageOperation::None)
+            {
+                HighlightSidebarDropContainer(nullptr);
+                m_hoveredLocationIndex = -1;
+                e.AcceptedOperation(Windows::ApplicationModel::DataTransfer::DataPackageOperation::None);
+                e.Handled(true);
+                return;
+            }
+            bool isMove = (op == Windows::ApplicationModel::DataTransfer::DataPackageOperation::Move);
             m_hoveredLocationIndex = rowIdx;
             HighlightSidebarDropContainer(LocationsListView().ContainerFromIndex(rowIdx).try_as<Control>());
-            e.AcceptedOperation(isMove
-                ? Windows::ApplicationModel::DataTransfer::DataPackageOperation::Move
-                : Windows::ApplicationModel::DataTransfer::DataPackageOperation::Copy);
+            e.AcceptedOperation(op);
             e.DragUIOverride().IsCaptionVisible(true);
             e.DragUIOverride().IsGlyphVisible(true);
-            e.DragUIOverride().Caption((isMove ? ::FounderCore::I18n::Tr(L"移动到 ", L"Move to ") : ::FounderCore::I18n::Tr(L"拷贝到 ", L"Copy to ")) + locTitle);
+            e.DragUIOverride().Caption((isMove ? ::FounderCore::I18n::Tr(L"移到 ", L"Move to ") : ::FounderCore::I18n::Tr(L"拷贝到 ", L"Copy to ")) + locTitle);
             e.Handled(true);
             return;
         }
@@ -2572,15 +3085,24 @@ namespace winrt::Founder::implementation
         auto si = m_locationItems.GetAt(static_cast<uint32_t>(targetIdx));
         std::wstring locPath = si.Path().c_str();
 
+        auto allowedOps = e.AllowedOperations();
+        bool wantMoveKey = ((GetKeyState(VK_CONTROL) & 0x8000) == 0);
+        bool forceMoveKey = ((GetKeyState(VK_SHIFT) & 0x8000) != 0);
         std::vector<std::wstring> srcPaths = ExtractFounderPathsFromDataView(e.DataView());
         if (srcPaths.empty() && e.DataView().Contains(Windows::ApplicationModel::DataTransfer::StandardDataFormats::StorageItems()))
         {
-            auto items = co_await e.DataView().GetStorageItemsAsync();
-            for (auto const& item : items)
+            auto deferral = e.GetDeferral();
+            try
             {
-                std::wstring p = item.Path().c_str();
-                if (!p.empty()) srcPaths.push_back(std::move(p));
+                auto items = co_await e.DataView().GetStorageItemsAsync();
+                for (auto const& item : items)
+                {
+                    std::wstring p = item.Path().c_str();
+                    if (!p.empty()) srcPaths.push_back(std::move(p));
+                }
             }
+            catch (...) {}
+            deferral.Complete();
         }
         m_draggedPaths.clear();
         if (srcPaths.empty()) co_return;
@@ -2594,20 +3116,25 @@ namespace winrt::Founder::implementation
                     deletable.push_back(p);
             }
             if (!deletable.empty())
-            {
-                ::FounderCore::FileSystemService::DeleteItems(GetHwnd(), deletable, false, true);
-                RefreshCurrentDirectory(L"", true);
-            }
+                RunDeleteToRecycleBinAsync(std::move(deletable));
             co_return;
         }
 
-        if (locPath != L"THIS_PC" && locPath.rfind(L"founder://", 0) != 0 && std::filesystem::is_directory(locPath))
+        if (IsWritableDirectoryDropTarget(locPath))
         {
             if (IsSameFolderDrag(srcPaths, locPath) || IsSelfOrDescendantPath(srcPaths, locPath))
                 co_return;
-            bool isMove = ShouldMoveByDefault(srcPaths, locPath);
-            ::FounderCore::FileSystemService::CopyOrMoveItems(GetHwnd(), srcPaths, locPath, isMove, true);
-            RefreshCurrentDirectory(L"", true);
+            bool wantMove = wantMoveKey;
+            if (wantMove && !forceMoveKey && srcPaths.front().size() >= 2 && locPath.size() >= 2 &&
+                srcPaths.front()[1] == L':' && locPath[1] == L':')
+            {
+                if (towupper(srcPaths.front()[0]) != towupper(locPath[0]))
+                    wantMove = false;
+            }
+            auto op = ResolveDropOperation(allowedOps, wantMove);
+            if (op == Windows::ApplicationModel::DataTransfer::DataPackageOperation::None) co_return;
+            bool isMove = (op == Windows::ApplicationModel::DataTransfer::DataPackageOperation::Move);
+            RunCopyOrMoveAsync(std::move(srcPaths), locPath, isMove, true);
         }
     }
 
@@ -2654,7 +3181,9 @@ namespace winrt::Founder::implementation
             }
             e.Handled(true);
         }
-        else if (e.DataView().Properties().HasKey(L"FounderPaths") && m_tagItems.Size() > 0)
+        else if ((e.DataView().Properties().HasKey(L"FounderPaths") ||
+                  e.DataView().Contains(Windows::ApplicationModel::DataTransfer::StandardDataFormats::StorageItems())) &&
+                 m_tagItems.Size() > 0)
         {
             auto pt = e.GetPosition(TagsListView());
             int maxIdx = std::max(0, static_cast<int>(m_tagItems.Size()) - 1);
@@ -2679,13 +3208,18 @@ namespace winrt::Founder::implementation
         if (m_draggedTagContainer) m_draggedTagContainer.Opacity(0.0);
     }
 
-    void MainWindow::OnTagsDrop(IInspectable const&, DragEventArgs const& e)
+    winrt::fire_and_forget MainWindow::OnTagsDrop(IInspectable const&, DragEventArgs const& e)
     {
+        auto lifetime = get_strong();
         e.Handled(true);
         int src = m_dragSourceTagIndex;
         int dst = m_dragTargetTagIndex;
+        std::wstring sec = m_draggingSidebarSection;
         ResetSidebarReorderGap(TagsListView(), static_cast<int>(m_tagItems.Size()));
-        if (m_draggingSidebarSection == L"Tags" && src >= 0 && dst >= 0 && src != dst &&
+        m_dragSourceTagIndex = -1;
+        m_dragTargetTagIndex = -1;
+
+        if (sec == L"Tags" && src >= 0 && dst >= 0 && src != dst &&
             src < static_cast<int>(m_tagItems.Size()) && dst < static_cast<int>(m_tagItems.Size()))
         {
             auto item = m_tagItems.GetAt(static_cast<uint32_t>(src));
@@ -2697,25 +3231,34 @@ namespace winrt::Founder::implementation
             for (uint32_t i = 0; i < m_tagItems.Size(); ++i)
                 names.push_back(m_tagItems.GetAt(i).Title().c_str());
             ::FounderCore::SettingsStore::Instance().ReorderTagDefinitions(names);
+            co_return;
         }
-        else if (e.DataView().Properties().HasKey(L"FounderPaths") && m_tagItems.Size() > 0)
+
+        if (m_tagItems.Size() == 0) co_return;
+        auto pt = e.GetPosition(TagsListView());
+        int maxIdx = std::max(0, static_cast<int>(m_tagItems.Size()) - 1);
+        int targetIdx = std::clamp(static_cast<int>(pt.Y / 32.0), 0, maxIdx);
+        std::wstring tagTitle = m_tagItems.GetAt(static_cast<uint32_t>(targetIdx)).Title().c_str();
+
+        std::vector<std::wstring> srcPaths = ExtractFounderPathsFromDataView(e.DataView());
+        if (srcPaths.empty() && e.DataView().Contains(Windows::ApplicationModel::DataTransfer::StandardDataFormats::StorageItems()))
         {
-            auto pt = e.GetPosition(TagsListView());
-            int maxIdx = std::max(0, static_cast<int>(m_tagItems.Size()) - 1);
-            int targetIdx = std::clamp(static_cast<int>(pt.Y / 32.0), 0, maxIdx);
-            std::wstring tagTitle = m_tagItems.GetAt(static_cast<uint32_t>(targetIdx)).Title().c_str();
-            auto txt = unbox_value<hstring>(e.DataView().Properties().Lookup(L"FounderPaths"));
-            std::wstringstream ss(txt.c_str());
-            std::wstring line;
-            while (std::getline(ss, line))
+            auto deferral = e.GetDeferral();
+            try
             {
-                if (!line.empty() && line.back() == L'\r') line.pop_back();
-                if (!line.empty())
-                    ::FounderCore::SettingsStore::Instance().AddTagToPath(line, tagTitle);
+                auto items = co_await e.DataView().GetStorageItemsAsync();
+                for (auto const& si : items)
+                {
+                    std::wstring p = si.Path().c_str();
+                    if (!p.empty()) srcPaths.push_back(std::move(p));
+                }
             }
+            catch (...) {}
+            deferral.Complete();
         }
-        m_dragSourceTagIndex = -1;
-        m_dragTargetTagIndex = -1;
+        m_draggedPaths.clear();
+        for (auto const& p : srcPaths)
+            ::FounderCore::SettingsStore::Instance().AddTagToPath(p, tagTitle);
     }
 
     void MainWindow::OnTagsDragCompleted(ListViewBase const&, DragItemsCompletedEventArgs const&)
@@ -5069,10 +5612,21 @@ namespace winrt::Founder::implementation
         std::wstring joined;
         for (auto const& obj : e.Items())
         {
-            if (auto it = obj.try_as<winrt::Founder::FileItem>())
+            winrt::Founder::FileItem it{ nullptr };
+            if (auto direct = obj.try_as<winrt::Founder::FileItem>())
+                it = direct;
+            else if (auto lvi = obj.try_as<ListViewItem>())
+                it = lvi.Tag().try_as<winrt::Founder::FileItem>();
+
+            if (it)
             {
                 std::wstring p = it.FullPath().c_str();
-                if (!p.empty() && p.rfind(L"founder://", 0) != 0)
+                if (!p.empty() &&
+                    p != L"THIS_PC" && p != L"RECENTS" && p != L"APPS" &&
+                    p.rfind(L"founder://", 0) != 0 &&
+                    p.rfind(L"TAG:", 0) != 0 &&
+                    !::FounderCore::ZipService::IsZipVirtualPath(p) &&
+                    GetFileAttributesW(p.c_str()) != INVALID_FILE_ATTRIBUTES)
                 {
                     paths.push_back(p);
                     if (!joined.empty()) joined += L"\n";
@@ -5080,7 +5634,11 @@ namespace winrt::Founder::implementation
                 }
             }
         }
-        if (paths.empty()) return;
+        if (paths.empty())
+        {
+            e.Cancel(true);
+            return;
+        }
         m_draggedPaths = paths;
 
         e.Data().Properties().Insert(L"FounderPaths", box_value(joined));
@@ -5129,8 +5687,38 @@ namespace winrt::Founder::implementation
         auto fi = fe.DataContext().try_as<winrt::Founder::FileItem>();
         if (!fi || !fi.IsDirectory()) return;
 
+        if (m_draggingSidebarItem || e.DataView().Properties().HasKey(L"FounderSidebarKey"))
+        {
+            if (m_currentDropTarget) { m_currentDropTarget.IsDropTarget(false); m_currentDropTarget = nullptr; }
+            e.AcceptedOperation(Windows::ApplicationModel::DataTransfer::DataPackageOperation::None);
+            e.Handled(true);
+            return;
+        }
+
+        bool hasFiles = e.DataView().Properties().HasKey(L"FounderPaths") ||
+            e.DataView().Contains(Windows::ApplicationModel::DataTransfer::StandardDataFormats::StorageItems());
         std::wstring destFolder = fi.FullPath().c_str();
-        if (!m_draggedPaths.empty() && IsSameFolderDrag(m_draggedPaths, destFolder))
+        if (!hasFiles || !IsWritableDirectoryDropTarget(destFolder))
+        {
+            if (m_currentDropTarget) { m_currentDropTarget.IsDropTarget(false); m_currentDropTarget = nullptr; }
+            e.AcceptedOperation(Windows::ApplicationModel::DataTransfer::DataPackageOperation::None);
+            e.Handled(true);
+            return;
+        }
+
+        std::vector<std::wstring> srcPaths = ExtractFounderPathsFromDataView(e.DataView());
+        if (srcPaths.empty()) srcPaths = m_draggedPaths;
+        if (!srcPaths.empty() && (IsSameFolderDrag(srcPaths, destFolder) || IsSelfOrDescendantPath(srcPaths, destFolder)))
+        {
+            if (m_currentDropTarget) { m_currentDropTarget.IsDropTarget(false); m_currentDropTarget = nullptr; }
+            e.AcceptedOperation(Windows::ApplicationModel::DataTransfer::DataPackageOperation::None);
+            e.Handled(true);
+            return;
+        }
+
+        bool wantMove = ShouldMoveByDefault(srcPaths, destFolder);
+        auto op = ResolveDropOperation(e.AllowedOperations(), wantMove);
+        if (op == Windows::ApplicationModel::DataTransfer::DataPackageOperation::None)
         {
             if (m_currentDropTarget) { m_currentDropTarget.IsDropTarget(false); m_currentDropTarget = nullptr; }
             e.AcceptedOperation(Windows::ApplicationModel::DataTransfer::DataPackageOperation::None);
@@ -5144,10 +5732,7 @@ namespace winrt::Founder::implementation
             m_currentDropTarget = fi;
             fi.IsDropTarget(true);
         }
-        bool copyKey = (GetKeyState(VK_CONTROL) & 0x8000) != 0;
-        e.AcceptedOperation(copyKey
-            ? Windows::ApplicationModel::DataTransfer::DataPackageOperation::Copy
-            : Windows::ApplicationModel::DataTransfer::DataPackageOperation::Move);
+        e.AcceptedOperation(op);
         e.DragUIOverride().IsCaptionVisible(false);
         e.DragUIOverride().IsGlyphVisible(false);
         e.Handled(true);
@@ -5173,37 +5758,67 @@ namespace winrt::Founder::implementation
         auto fi = fe.DataContext().try_as<winrt::Founder::FileItem>();
         if (!fi || !fi.IsDirectory()) co_return;
         fi.IsDropTarget(false);
+        if (m_currentDropTarget == fi) m_currentDropTarget = nullptr;
         e.Handled(true);
 
-        std::wstring destFolder = fi.FullPath().c_str();
-        std::vector<std::wstring> srcPaths;
-
-        if (e.DataView().Properties().HasKey(L"FounderPaths"))
+        if (m_draggingSidebarItem || e.DataView().Properties().HasKey(L"FounderSidebarKey"))
         {
-            auto txt = unbox_value<hstring>(e.DataView().Properties().Lookup(L"FounderPaths"));
-            std::wstringstream ss(txt.c_str());
-            std::wstring line;
-            while (std::getline(ss, line))
-                if (!line.empty() && _wcsicmp(line.c_str(), destFolder.c_str()) != 0)
-                    srcPaths.push_back(line);
+            m_draggedPaths.clear();
+            co_return;
         }
-        else if (e.DataView().Contains(Windows::ApplicationModel::DataTransfer::StandardDataFormats::StorageItems()))
+
+        std::wstring destFolder = fi.FullPath().c_str();
+        if (!IsWritableDirectoryDropTarget(destFolder))
         {
-            auto items = co_await e.DataView().GetStorageItemsAsync();
-            for (auto const& si : items)
+            m_draggedPaths.clear();
+            co_return;
+        }
+
+        auto allowedOps = e.AllowedOperations();
+        bool wantMoveKey = ((GetKeyState(VK_CONTROL) & 0x8000) == 0);
+        bool forceMoveKey = ((GetKeyState(VK_SHIFT) & 0x8000) != 0);
+
+        std::vector<std::wstring> srcPaths = ExtractFounderPathsFromDataView(e.DataView());
+        if (srcPaths.empty() && e.DataView().Contains(Windows::ApplicationModel::DataTransfer::StandardDataFormats::StorageItems()))
+        {
+            auto deferral = e.GetDeferral();
+            try
             {
-                std::wstring p = si.Path().c_str();
-                if (!p.empty() && _wcsicmp(p.c_str(), destFolder.c_str()) != 0)
-                    srcPaths.push_back(p);
+                auto items = co_await e.DataView().GetStorageItemsAsync();
+                for (auto const& si : items)
+                {
+                    std::wstring p = si.Path().c_str();
+                    if (!p.empty() && _wcsicmp(p.c_str(), destFolder.c_str()) != 0)
+                        srcPaths.push_back(std::move(p));
+                }
             }
+            catch (...) {}
+            deferral.Complete();
+        }
+        else
+        {
+            srcPaths.erase(
+                std::remove_if(srcPaths.begin(), srcPaths.end(), [&](std::wstring const& p)
+                {
+                    return p.empty() || _wcsicmp(p.c_str(), destFolder.c_str()) == 0;
+                }),
+                srcPaths.end());
         }
 
         m_draggedPaths.clear();
-        if (!srcPaths.empty() && !IsSameFolderDrag(srcPaths, destFolder))
+        if (!srcPaths.empty() && !IsSameFolderDrag(srcPaths, destFolder) && !IsSelfOrDescendantPath(srcPaths, destFolder))
         {
-            bool isMove = (GetKeyState(VK_CONTROL) & 0x8000) == 0;
-            ::FounderCore::FileSystemService::CopyOrMoveItems(GetHwnd(), srcPaths, destFolder, isMove);
-            RefreshCurrentDirectory();
+            bool wantMove = wantMoveKey;
+            if (wantMove && !forceMoveKey && srcPaths.front().size() >= 2 && destFolder.size() >= 2 &&
+                srcPaths.front()[1] == L':' && destFolder[1] == L':')
+            {
+                if (towupper(srcPaths.front()[0]) != towupper(destFolder[0]))
+                    wantMove = false;
+            }
+            auto op = ResolveDropOperation(allowedOps, wantMove);
+            if (op == Windows::ApplicationModel::DataTransfer::DataPackageOperation::None) co_return;
+            bool isMove = (op == Windows::ApplicationModel::DataTransfer::DataPackageOperation::Move);
+            RunCopyOrMoveAsync(std::move(srcPaths), destFolder, isMove, true);
         }
     }
 
@@ -5214,38 +5829,70 @@ namespace winrt::Founder::implementation
             e.AcceptedOperation(Windows::ApplicationModel::DataTransfer::DataPackageOperation::None);
             return;
         }
-        // Prevent dragging a file slightly within its own folder from accidentally triggering a Copy onto itself!
-        if (e.DataView().Properties().HasKey(L"FounderPaths"))
+
+        bool hasFiles = e.DataView().Properties().HasKey(L"FounderPaths") ||
+            e.DataView().Contains(Windows::ApplicationModel::DataTransfer::StandardDataFormats::StorageItems());
+        if (!hasFiles)
         {
-            std::vector<std::wstring> srcs;
-            auto txt = unbox_value<hstring>(e.DataView().Properties().Lookup(L"FounderPaths"));
-            std::wstringstream ss(txt.c_str());
-            std::wstring line;
-            while (std::getline(ss, line))
-                if (!line.empty()) srcs.push_back(line);
-            if (IsSameFolderDrag(srcs, CurrentTab().currentPath))
-            {
-                e.AcceptedOperation(Windows::ApplicationModel::DataTransfer::DataPackageOperation::None);
-                return;
-            }
-            bool copyKey = (GetKeyState(VK_CONTROL) & 0x8000) != 0;
-            e.AcceptedOperation(copyKey
-                ? Windows::ApplicationModel::DataTransfer::DataPackageOperation::Copy
-                : Windows::ApplicationModel::DataTransfer::DataPackageOperation::Move);
+            e.AcceptedOperation(Windows::ApplicationModel::DataTransfer::DataPackageOperation::None);
             return;
         }
-        if (e.DataView().Contains(Windows::ApplicationModel::DataTransfer::StandardDataFormats::StorageItems()))
+
+        std::wstring const& cur = CurrentTab().currentPath;
+        std::vector<std::wstring> srcPaths = ExtractFounderPathsFromDataView(e.DataView());
+        if (srcPaths.empty()) srcPaths = m_draggedPaths;
+
+        // 1. Recycle Bin view -> Move to Recycle Bin
+        if (cur == L"founder://recyclebin")
         {
-            if (!m_draggedPaths.empty() && IsSameFolderDrag(m_draggedPaths, CurrentTab().currentPath))
+            bool anyDeletable = srcPaths.empty(); // external drag from Explorer/Desktop
+            for (auto const& p : srcPaths)
+            {
+                if (::FounderCore::FileSystemService::GetItemCapabilities(p).canDelete)
+                {
+                    anyDeletable = true;
+                    break;
+                }
+            }
+            if (!anyDeletable)
             {
                 e.AcceptedOperation(Windows::ApplicationModel::DataTransfer::DataPackageOperation::None);
                 return;
             }
-            bool copyKey = (GetKeyState(VK_CONTROL) & 0x8000) != 0;
-            e.AcceptedOperation(copyKey
-                ? Windows::ApplicationModel::DataTransfer::DataPackageOperation::Copy
-                : Windows::ApplicationModel::DataTransfer::DataPackageOperation::Move);
+            e.AcceptedOperation(Windows::ApplicationModel::DataTransfer::DataPackageOperation::Move);
+            e.DragUIOverride().IsCaptionVisible(true);
+            e.DragUIOverride().IsGlyphVisible(true);
+            e.DragUIOverride().Caption(::FounderCore::I18n::HTr(L"移到 回收站", L"Move to Recycle Bin"));
+            return;
         }
+
+        // 2. Tag virtual view -> Apply that tag to dropped files
+        if (cur.rfind(L"TAG:", 0) == 0)
+        {
+            std::wstring tagName = cur.substr(4);
+            e.AcceptedOperation(Windows::ApplicationModel::DataTransfer::DataPackageOperation::Copy);
+            e.DragUIOverride().IsCaptionVisible(true);
+            e.DragUIOverride().IsGlyphVisible(true);
+            e.DragUIOverride().Caption(::FounderCore::I18n::Tr(L"添加标签 \"", L"Add Tag \"") + tagName + L"\"");
+            return;
+        }
+
+        // 3. Reject all other virtual / read-only views (THIS_PC, RECENTS, APPS, network, zip://, CD-ROM)
+        if (!IsWritableDirectoryDropTarget(cur))
+        {
+            e.AcceptedOperation(Windows::ApplicationModel::DataTransfer::DataPackageOperation::None);
+            return;
+        }
+
+        // 4. Real writable folder: prevent dropping into own parent or self/descendant
+        if (!srcPaths.empty() && (IsSameFolderDrag(srcPaths, cur) || IsSelfOrDescendantPath(srcPaths, cur)))
+        {
+            e.AcceptedOperation(Windows::ApplicationModel::DataTransfer::DataPackageOperation::None);
+            return;
+        }
+
+        bool wantMove = ShouldMoveByDefault(srcPaths, cur);
+        e.AcceptedOperation(ResolveDropOperation(e.AllowedOperations(), wantMove));
     }
 
     winrt::fire_and_forget MainWindow::OnCanvasDrop(IInspectable const&, DragEventArgs const& e)
@@ -5257,33 +5904,81 @@ namespace winrt::Founder::implementation
             co_return;
         }
 
-        std::vector<std::wstring> srcPaths;
-        if (e.DataView().Properties().HasKey(L"FounderPaths"))
+        bool hasFiles = e.DataView().Properties().HasKey(L"FounderPaths") ||
+            e.DataView().Contains(Windows::ApplicationModel::DataTransfer::StandardDataFormats::StorageItems());
+        if (!hasFiles)
         {
-            auto txt = unbox_value<hstring>(e.DataView().Properties().Lookup(L"FounderPaths"));
-            std::wstringstream ss(txt.c_str());
-            std::wstring line;
-            while (std::getline(ss, line))
-                if (!line.empty()) srcPaths.push_back(line);
+            m_draggedPaths.clear();
+            co_return;
         }
-        else if (e.DataView().Contains(Windows::ApplicationModel::DataTransfer::StandardDataFormats::StorageItems()))
+
+        std::wstring cur = CurrentTab().currentPath;
+        bool isRecycleBin = (cur == L"founder://recyclebin");
+        bool isTagView = (cur.rfind(L"TAG:", 0) == 0);
+        if (!isRecycleBin && !isTagView && !IsWritableDirectoryDropTarget(cur))
         {
-            auto items = co_await e.DataView().GetStorageItemsAsync();
-            for (auto const& si : items)
-                srcPaths.push_back(si.Path().c_str());
+            m_draggedPaths.clear();
+            co_return;
+        }
+
+        auto allowedOps = e.AllowedOperations();
+        bool wantMoveKey = ((GetKeyState(VK_CONTROL) & 0x8000) == 0);
+        bool forceMoveKey = ((GetKeyState(VK_SHIFT) & 0x8000) != 0);
+
+        std::vector<std::wstring> srcPaths = ExtractFounderPathsFromDataView(e.DataView());
+        if (srcPaths.empty() && e.DataView().Contains(Windows::ApplicationModel::DataTransfer::StandardDataFormats::StorageItems()))
+        {
+            auto deferral = e.GetDeferral();
+            try
+            {
+                auto items = co_await e.DataView().GetStorageItemsAsync();
+                for (auto const& si : items)
+                {
+                    std::wstring p = si.Path().c_str();
+                    if (!p.empty()) srcPaths.push_back(std::move(p));
+                }
+            }
+            catch (...) {}
+            deferral.Complete();
         }
         m_draggedPaths.clear();
+        if (srcPaths.empty()) co_return;
 
-        if (!srcPaths.empty() && !IsSameFolderDrag(srcPaths, CurrentTab().currentPath))
+        if (isRecycleBin)
         {
-            bool isMove = (GetKeyState(VK_CONTROL) & 0x8000) == 0;
-            if (isMove && !CurrentTab().currentPath.empty() && srcPaths.front().size() >= 2 && CurrentTab().currentPath.size() >= 2)
+            std::vector<std::wstring> deletable;
+            for (auto const& p : srcPaths)
             {
-                if (towupper(srcPaths.front()[0]) != towupper(CurrentTab().currentPath[0]))
-                    isMove = false; // Cross-volume defaults to Copy just like Windows & macOS
+                if (::FounderCore::FileSystemService::GetItemCapabilities(p).canDelete)
+                    deletable.push_back(p);
             }
-            ::FounderCore::FileSystemService::CopyOrMoveItems(GetHwnd(), srcPaths, CurrentTab().currentPath, isMove);
-            RefreshCurrentDirectory();
+            if (!deletable.empty())
+                RunDeleteToRecycleBinAsync(std::move(deletable));
+            co_return;
+        }
+
+        if (isTagView)
+        {
+            std::wstring tagName = cur.substr(4);
+            for (auto const& p : srcPaths)
+                ::FounderCore::SettingsStore::Instance().AddTagToPath(p, tagName);
+            RefreshCurrentDirectory(L"", true);
+            co_return;
+        }
+
+        if (!IsSameFolderDrag(srcPaths, cur) && !IsSelfOrDescendantPath(srcPaths, cur))
+        {
+            bool wantMove = wantMoveKey;
+            if (wantMove && !forceMoveKey && srcPaths.front().size() >= 2 && cur.size() >= 2 &&
+                srcPaths.front()[1] == L':' && cur[1] == L':')
+            {
+                if (towupper(srcPaths.front()[0]) != towupper(cur[0]))
+                    wantMove = false;
+            }
+            auto op = ResolveDropOperation(allowedOps, wantMove);
+            if (op == Windows::ApplicationModel::DataTransfer::DataPackageOperation::None) co_return;
+            bool isMove = (op == Windows::ApplicationModel::DataTransfer::DataPackageOperation::Move);
+            RunCopyOrMoveAsync(std::move(srcPaths), cur, isMove, true);
         }
     }
 
@@ -5497,15 +6192,24 @@ namespace winrt::Founder::implementation
         }
 
         // Case 2: Real files/folders dropped from main view or Explorer
+        auto allowedOps = e.AllowedOperations();
+        bool wantMoveKey = ((GetKeyState(VK_CONTROL) & 0x8000) == 0);
+        bool forceMoveKey = ((GetKeyState(VK_SHIFT) & 0x8000) != 0);
         std::vector<std::wstring> srcPaths = ExtractFounderPathsFromDataView(e.DataView());
         if (srcPaths.empty() && e.DataView().Contains(Windows::ApplicationModel::DataTransfer::StandardDataFormats::StorageItems()))
         {
-            auto items = co_await e.DataView().GetStorageItemsAsync();
-            for (auto const& si : items)
+            auto deferral = e.GetDeferral();
+            try
             {
-                std::wstring p = si.Path().c_str();
-                if (!p.empty()) srcPaths.push_back(std::move(p));
+                auto items = co_await e.DataView().GetStorageItemsAsync();
+                for (auto const& si : items)
+                {
+                    std::wstring p = si.Path().c_str();
+                    if (!p.empty()) srcPaths.push_back(std::move(p));
+                }
             }
+            catch (...) {}
+            deferral.Complete();
         }
         m_draggedPaths.clear();
         if (srcPaths.empty()) co_return;
@@ -5513,13 +6217,19 @@ namespace winrt::Founder::implementation
         if (dropMode == 2 && dstIdx >= 0 && dstIdx < static_cast<int>(m_favoriteItems.Size()))
         {
             std::wstring favPath = m_favoriteItems.GetAt(static_cast<uint32_t>(dstIdx)).Path().c_str();
-            bool isRealDir = !favPath.empty() && favPath != L"RECENTS" && favPath != L"APPS" &&
-                favPath.rfind(L"founder://", 0) != 0 && std::filesystem::is_directory(favPath);
-            if (isRealDir && !IsSameFolderDrag(srcPaths, favPath) && !IsSelfOrDescendantPath(srcPaths, favPath))
+            if (IsWritableDirectoryDropTarget(favPath) && !IsSameFolderDrag(srcPaths, favPath) && !IsSelfOrDescendantPath(srcPaths, favPath))
             {
-                bool isMove = ShouldMoveByDefault(srcPaths, favPath);
-                ::FounderCore::FileSystemService::CopyOrMoveItems(GetHwnd(), srcPaths, favPath, isMove, true);
-                RefreshCurrentDirectory(L"", true);
+                bool wantMove = wantMoveKey;
+                if (wantMove && !forceMoveKey && srcPaths.front().size() >= 2 && favPath.size() >= 2 &&
+                    srcPaths.front()[1] == L':' && favPath[1] == L':')
+                {
+                    if (towupper(srcPaths.front()[0]) != towupper(favPath[0]))
+                        wantMove = false;
+                }
+                auto op = ResolveDropOperation(allowedOps, wantMove);
+                if (op == Windows::ApplicationModel::DataTransfer::DataPackageOperation::None) co_return;
+                bool isMove = (op == Windows::ApplicationModel::DataTransfer::DataPackageOperation::Move);
+                RunCopyOrMoveAsync(std::move(srcPaths), favPath, isMove, true);
             }
             co_return;
         }
@@ -5549,14 +6259,28 @@ namespace winrt::Founder::implementation
         bool alt = IsAltDown();
         auto key = e.Key();
 
+        // macOS Finder-style gating: item-targeted keys only act when something is selected.
+        bool hasSelection = !GetSelectedPaths().empty();
+
         if (key == VirtualKey::Space && !ctrl && !alt)
         {
+            auto& qlWm = ::FounderCore::WindowManager::Instance();
+            if (qlWm.IsQuickLookOpen())
+            {
+                // Space always closes an open Quick Look, like Finder.
+                e.Handled(true);
+                qlWm.CloseQuickLook();
+                return;
+            }
+            if (!hasSelection)
+                return; // Nothing selected: Space does nothing and is not swallowed.
             e.Handled(true);
             OnQuickLookClick(nullptr, nullptr);
             return;
         }
         if (key == VirtualKey::F2 || (key == VirtualKey::Enter && !ctrl && !alt && !shift && !m_renamingItem && !::FounderCore::WindowManager::Instance().IsQuickLookOpen()))
         {
+            if (!hasSelection) return;
             if (auto it = GetPrimarySelectedItem())
             {
                 if (::FounderCore::FileSystemService::GetItemCapabilities(it.FullPath().c_str()).canRename)
@@ -5575,6 +6299,7 @@ namespace winrt::Founder::implementation
         }
         if (key == VirtualKey::Delete || (ctrl && key == VirtualKey::Back))
         {
+            if (!hasSelection) return; // Nothing selected: no delete action.
             e.Handled(true);
             std::vector<std::wstring> deletable;
             for (auto const& p : GetSelectedPaths())
@@ -5621,7 +6346,7 @@ namespace winrt::Founder::implementation
         else if (shift && key == VirtualKey::G && !m_renamingItem) { e.Handled(true); OpenGoToFolderOverlay(); }
         else if (shift && key == VirtualKey::N) { e.Handled(true); OnNewFolderClick(nullptr, nullptr); }
         else if (shift && static_cast<int>(key) == 190) { e.Handled(true); OnToggleDotFilesClick(nullptr, nullptr); }
-        else if (alt && key == VirtualKey::C) { e.Handled(true); OnCopyPathClick(nullptr, nullptr); }
+        else if (alt && key == VirtualKey::C) { if (!hasSelection) return; e.Handled(true); OnCopyPathClick(nullptr, nullptr); }
         else if (alt && key == VirtualKey::P) { e.Handled(true); OnTogglePathBarClick(nullptr, nullptr); }
         else if (key == VirtualKey::N) { e.Handled(true); OnNewWindowClick(nullptr, nullptr); }
         else if (key == VirtualKey::T) { e.Handled(true); OnNewTabClick(nullptr, nullptr); }
@@ -5636,7 +6361,7 @@ namespace winrt::Founder::implementation
                 NavigateTo(CurrentTab().currentPath, false);
             }
         }
-        else if (key == VirtualKey::I) { e.Handled(true); OnGetInfoClick(nullptr, nullptr); }
+        else if (key == VirtualKey::I) { if (!hasSelection) return; e.Handled(true); OnGetInfoClick(nullptr, nullptr); }
         else if (key == VirtualKey::F) { e.Handled(true); OnSearchToggleClick(nullptr, nullptr); }
         else if (static_cast<int>(key) == 188) { e.Handled(true); OnOpenSettingsClick(nullptr, nullptr); }
         else if (shift && static_cast<int>(key) == 190) { e.Handled(true); OnToggleDotFilesClick(nullptr, nullptr); }
@@ -5644,8 +6369,8 @@ namespace winrt::Founder::implementation
         else if (key == VirtualKey::Number2) { e.Handled(true); ApplyViewMode(1); }
         else if (key == VirtualKey::Number3) { e.Handled(true); ApplyViewMode(2); }
         else if (key == VirtualKey::Number4) { e.Handled(true); ApplyViewMode(3); }
-        else if (key == VirtualKey::C) { e.Handled(true); ::FounderCore::FileSystemService::CopyPathsToClipboard(GetSelectedPaths(), false); }
-        else if (key == VirtualKey::X) { e.Handled(true); ::FounderCore::FileSystemService::CopyPathsToClipboard(GetSelectedPaths(), true); }
+        else if (key == VirtualKey::C) { if (!hasSelection) return; e.Handled(true); ::FounderCore::FileSystemService::CopyPathsToClipboard(GetSelectedPaths(), false); }
+        else if (key == VirtualKey::X) { if (!hasSelection) return; e.Handled(true); ::FounderCore::FileSystemService::CopyPathsToClipboard(GetSelectedPaths(), true); }
         else if (key == VirtualKey::V)
         {
             e.Handled(true);
@@ -5654,10 +6379,12 @@ namespace winrt::Founder::implementation
         }
         else if (key == VirtualKey::D)
         {
+            if (!hasSelection) return;
             e.Handled(true);
             ::FounderCore::FileSystemService::DuplicateItems(GetHwnd(), GetSelectedPaths());
             RefreshCurrentDirectory();
         }
+
     }
 
     void MainWindow::OnSearchToggleClick(IInspectable const&, RoutedEventArgs const&)
@@ -6431,6 +7158,41 @@ namespace winrt::Founder::implementation
     {
         if (path.empty()) return;
 
+        // Double-clicking a disk image (.iso / .img / .vhd / .vhdx) mounts it natively and
+        // opens the mounted drive in Founder, instead of popping the Windows "Open With" dialog.
+        if (!isDirectory && ::FounderCore::FileSystemService::IsMountableDiskImage(path))
+        {
+            bool ctrl = IsCtrlDown();
+            auto dq = DispatcherQueue();
+            auto weakThis = get_weak();
+            std::thread([weakThis, dq, path, ctrl]()
+            {
+                std::wstring root = ::FounderCore::FileSystemService::MountDiskImageAndGetDriveRoot(path);
+                dq.TryEnqueue([weakThis, root, ctrl]()
+                {
+                    auto strong = weakThis.get();
+                    if (!strong) return;
+                    if (root.empty())
+                    {
+                        if (!strong->RootGrid().XamlRoot()) return;
+                        ContentDialog dlg;
+                        dlg.XamlRoot(strong->RootGrid().XamlRoot());
+                        dlg.Title(box_value(::FounderCore::I18n::HTr(L"无法装载磁盘映像", L"Unable to Mount Disk Image")));
+                        dlg.CloseButtonText(::FounderCore::I18n::HTr(L"好", L"OK"));
+                        dlg.ShowAsync();
+                        return;
+                    }
+                    strong->RebuildSidebar();
+                    if (ctrl)
+                        ::FounderCore::WindowManager::Instance().CreateNewWindow(root);
+                    else
+                        strong->NavigateTo(root);
+                    ::FounderCore::WindowManager::Instance().RefreshAllMainWindows();
+                });
+            }).detach();
+            return;
+        }
+
         if (isDirectory)
         {
             if (IsCtrlDown())
@@ -6514,7 +7276,7 @@ namespace winrt::Founder::implementation
 
         ContentDialog dlg;
         dlg.XamlRoot(RootGrid().XamlRoot());
-        dlg.Title(box_value(::FounderCore::I18n::HTr(L"压缩(Zipped)文件夹", L"Compressed (Zipped) Folders")));
+        dlg.Title(box_value(::FounderCore::I18n::HTr(L"压缩文件夹", L"Compressed Folder")));
 
         StackPanel body;
         body.Spacing(8);
@@ -6522,15 +7284,15 @@ namespace winrt::Founder::implementation
 
         TextBlock lead;
         lead.Text(::FounderCore::I18n::Tr(
-            L"此应用程序可能依赖于此压缩文件夹中的其他压缩文件。",
-            L"This application may depend on other compressed files in this folder."));
+            L"此应用程序可能依赖于此压缩文件夹中的其他文件。",
+            L"This application may depend on other files in this compressed folder."));
         lead.TextWrapping(TextWrapping::Wrap);
         lead.FontWeight(Microsoft::UI::Text::FontWeights::SemiBold());
 
         TextBlock detail;
         detail.Text(::FounderCore::I18n::IsChinese()
-            ? (L"要让 "" + fileName + L"" 正常运行，建议你先全部解压缩所有文件。")
-            : (L"For "" + fileName + L"" to run properly, it is recommended that you first extract all files."));
+            ? (L"要让 \"" + fileName + L"\" 正常运行，建议你先全部解压缩所有文件。")
+            : (L"For \"" + fileName + L"\" to run properly, it is recommended that you first extract all files."));
         detail.TextWrapping(TextWrapping::Wrap);
         detail.Opacity(0.85);
 
@@ -6571,7 +7333,7 @@ namespace winrt::Founder::implementation
 
         ContentDialog dlg;
         dlg.XamlRoot(RootGrid().XamlRoot());
-        dlg.Title(box_value(::FounderCore::I18n::HTr(L"提取压缩(Zipped)文件夹", L"Extract Compressed (Zipped) Folders")));
+        dlg.Title(box_value(::FounderCore::I18n::HTr(L"全部解压缩", L"Extract All")));
         dlg.PrimaryButtonText(::FounderCore::I18n::HTr(L"提取", L"Extract"));
         dlg.CloseButtonText(::FounderCore::I18n::HTr(L"取消", L"Cancel"));
         dlg.DefaultButton(ContentDialogButton::Primary);

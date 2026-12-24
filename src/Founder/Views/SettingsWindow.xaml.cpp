@@ -648,10 +648,8 @@ namespace winrt::Founder::implementation
     {
         if (m_loading) return;
         bool wantDefault = CheckDefaultFileManager().IsChecked().GetBoolean();
-        if (wantDefault)
-            ::FounderCore::SystemIntegration::RunEnableScript();
-        else
-            ::FounderCore::SystemIntegration::RunRestoreScript();
+        // Also enables/disables desktop Space Quick Look, trayless residency and --background autostart.
+        ::FounderCore::SystemIntegration::SetDefaultFileManager(wantDefault);
 
         bool actual = ::FounderCore::SystemIntegration::IsFounderDefaultForFolders();
         if (actual != wantDefault)

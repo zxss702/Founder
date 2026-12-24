@@ -490,8 +490,19 @@ namespace winrt::Founder::implementation
     void QuickLookWindow::PositionAndSizeWindow(float desiredWDip, float desiredHDip, float minWDip, float minHDip)
     {
         HWND hwnd = GetHwnd();
-        HWND refHwnd = (m_ownerHwnd && IsWindow(m_ownerHwnd)) ? m_ownerHwnd : hwnd;
-        HMONITOR hMon = MonitorFromWindow(refHwnd, MONITOR_DEFAULTTONEAREST);
+        HMONITOR hMon = nullptr;
+        if (m_ownerHwnd && IsWindow(m_ownerHwnd))
+        {
+            hMon = MonitorFromWindow(m_ownerHwnd, MONITOR_DEFAULTTONEAREST);
+        }
+        else
+        {
+            POINT pt{};
+            if (GetCursorPos(&pt))
+                hMon = MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST);
+            else
+                hMon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTOPRIMARY);
+        }
         MONITORINFO mi{ sizeof(MONITORINFO) };
         GetMonitorInfoW(hMon, &mi);
         RECT work = mi.rcWork;

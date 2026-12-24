@@ -61,7 +61,7 @@
 
                     <TextBlock x:Name="LblLanguage" Text="语言：" FontWeight="SemiBold" FontSize="13" Margin="0,4,0,0" />
                     <ComboBox x:Name="LanguageCombo" HorizontalAlignment="Stretch" SelectionChanged="OnLanguageChanged">
-                        <ComboBoxItem Content="跟随系统 (Follow System)" Tag="auto" />
+                        <ComboBoxItem Content="跟随系统" Tag="auto" />
                         <ComboBoxItem Content="English" Tag="en-US" />
                         <ComboBoxItem Content="简体中文" Tag="zh-CN" />
                     </ComboBox>

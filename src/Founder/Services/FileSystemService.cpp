@@ -1,5 +1,6 @@
 #include "pch.h"
 #include <winioctl.h>
+#include <virtdisk.h>
 #include "FileSystemService.h"
 #include "I18n.h"
 #include "UndoManager.h"
@@ -836,16 +837,70 @@ namespace FounderCore
 
     bool FileSystemService::DeleteItems(HWND hwnd, std::vector<std::wstring> const& paths, bool permanent, bool recordUndo)
     {
-        if (paths.empty()) return false;
-        auto from = BuildDoubleNullList(paths);
-        SHFILEOPSTRUCTW op{};
-        op.hwnd = hwnd;
-        op.wFunc = FO_DELETE;
-        op.pFrom = from.c_str();
-        op.fFlags = permanent ? 0 : (FOF_ALLOWUNDO | FOF_NOCONFIRMATION);
-        bool ok = (SHFileOperationW(&op) == 0 && !op.fAnyOperationsAborted);
+        std::vector<std::wstring> validPaths;
+        validPaths.reserve(paths.size());
+        for (auto const& raw : paths)
+        {
+            if (raw.empty()) continue;
+            std::wstring p = raw;
+            std::replace(p.begin(), p.end(), L'/', L'\\');
+            while (p.size() > 3 && p.back() == L'\\') p.pop_back();
+            if (GetFileAttributesW(p.c_str()) != INVALID_FILE_ATTRIBUTES)
+                validPaths.push_back(std::move(p));
+        }
+        if (validPaths.empty()) return false;
+
+        bool ok = false;
+        bool usedFileOp = false;
+
+        HRESULT hrCom = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
+        bool shouldUninit = (hrCom == S_OK || hrCom == S_FALSE);
+        if (SUCCEEDED(hrCom))
+        {
+            winrt::com_ptr<IFileOperation> fileOp;
+            if (SUCCEEDED(CoCreateInstance(CLSID_FileOperation, nullptr, CLSCTX_ALL, IID_PPV_ARGS(fileOp.put()))) && fileOp)
+            {
+                DWORD flags = permanent
+                    ? 0u
+                    : (FOF_ALLOWUNDO | FOF_NOCONFIRMATION | FOF_NOERRORUI | FOFX_RECYCLEONDELETE);
+                fileOp->SetOperationFlags(flags);
+                if (hwnd) fileOp->SetOwnerWindow(hwnd);
+
+                bool addedAny = false;
+                for (auto const& p : validPaths)
+                {
+                    winrt::com_ptr<IShellItem> item;
+                    if (SUCCEEDED(SHCreateItemFromParsingName(p.c_str(), nullptr, IID_PPV_ARGS(item.put()))) && item)
+                    {
+                        if (SUCCEEDED(fileOp->DeleteItem(item.get(), nullptr)))
+                            addedAny = true;
+                    }
+                }
+                if (addedAny)
+                {
+                    usedFileOp = true;
+                    HRESULT hrPerf = fileOp->PerformOperations();
+                    BOOL aborted = FALSE;
+                    fileOp->GetAnyOperationsAborted(&aborted);
+                    ok = SUCCEEDED(hrPerf) && !aborted;
+                }
+            }
+            if (shouldUninit) CoUninitialize();
+        }
+
+        if (!usedFileOp)
+        {
+            auto from = BuildDoubleNullList(validPaths);
+            SHFILEOPSTRUCTW op{};
+            op.hwnd = hwnd;
+            op.wFunc = FO_DELETE;
+            op.pFrom = from.c_str();
+            op.fFlags = permanent ? 0 : (FOF_ALLOWUNDO | FOF_NOCONFIRMATION | FOF_NOERRORUI);
+            ok = (SHFileOperationW(&op) == 0 && !op.fAnyOperationsAborted);
+        }
+
         if (ok && !permanent && recordUndo)
-            UndoManager::Instance().RecordDeleteToRecycleBin(paths);
+            UndoManager::Instance().RecordDeleteToRecycleBin(validPaths);
         return ok;
     }
 
@@ -1552,6 +1607,208 @@ namespace FounderCore
 
         if (didInit) CoUninitialize();
         return ioctlEjected || shellOk || (driveType == DRIVE_CDROM && !isDriveStillPresent());
+    }
+
+    namespace
+    {
+        struct VirtDiskApi
+        {
+            using PFN_Open = DWORD(WINAPI*)(PVIRTUAL_STORAGE_TYPE, PCWSTR, VIRTUAL_DISK_ACCESS_MASK, OPEN_VIRTUAL_DISK_FLAG, POPEN_VIRTUAL_DISK_PARAMETERS, PHANDLE);
+            using PFN_Attach = DWORD(WINAPI*)(HANDLE, PSECURITY_DESCRIPTOR, ATTACH_VIRTUAL_DISK_FLAG, ULONG, PATTACH_VIRTUAL_DISK_PARAMETERS, LPOVERLAPPED);
+            using PFN_GetPhysicalPath = DWORD(WINAPI*)(HANDLE, PULONG, PWSTR);
+            HMODULE module{ nullptr };
+            PFN_Open open{ nullptr };
+            PFN_Attach attach{ nullptr };
+            PFN_GetPhysicalPath getPhysicalPath{ nullptr };
+
+            VirtDiskApi()
+            {
+                module = LoadLibraryW(L"virtdisk.dll");
+                if (!module) return;
+                open = reinterpret_cast<PFN_Open>(GetProcAddress(module, "OpenVirtualDisk"));
+                attach = reinterpret_cast<PFN_Attach>(GetProcAddress(module, "AttachVirtualDisk"));
+                getPhysicalPath = reinterpret_cast<PFN_GetPhysicalPath>(GetProcAddress(module, "GetVirtualDiskPhysicalPath"));
+            }
+            bool Ok() const { return open && attach && getPhysicalPath; }
+        };
+
+        VirtDiskApi& GetVirtDiskApi()
+        {
+            static VirtDiskApi api;
+            return api;
+        }
+
+        std::wstring LowerExt(std::wstring const& path)
+        {
+            std::wstring ext = std::filesystem::path(path).extension().wstring();
+            std::transform(ext.begin(), ext.end(), ext.begin(), ::towlower);
+            return ext;
+        }
+
+        bool GetStorageDeviceNumber(std::wstring const& devicePath, STORAGE_DEVICE_NUMBER& out)
+        {
+            HANDLE h = CreateFileW(devicePath.c_str(), 0, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING, 0, nullptr);
+            if (h == INVALID_HANDLE_VALUE) return false;
+            DWORD bytes = 0;
+            BOOL ok = DeviceIoControl(h, IOCTL_STORAGE_GET_DEVICE_NUMBER, nullptr, 0, &out, sizeof(out), &bytes, nullptr);
+            CloseHandle(h);
+            return ok != FALSE;
+        }
+
+        std::wstring LetterRoot(int index)
+        {
+            return std::wstring(1, static_cast<wchar_t>(L'A' + index)) + L":\\";
+        }
+
+        // Finds the drive letter whose volume lives on the given physical device (e.g. \\.\PhysicalDrive5 / \\.\CdRom1).
+        std::wstring FindDriveRootForPhysicalPath(std::wstring const& physicalPath)
+        {
+            if (physicalPath.empty()) return L"";
+            STORAGE_DEVICE_NUMBER target{};
+            bool haveTarget = GetStorageDeviceNumber(physicalPath, target);
+            DWORD mask = GetLogicalDrives();
+            for (int i = 0; i < 26; ++i)
+            {
+                if (!(mask & (1u << i))) continue;
+                std::wstring dev = L"\\\\.\\" + std::wstring(1, static_cast<wchar_t>(L'A' + i)) + L":";
+                if (_wcsicmp(dev.c_str(), physicalPath.c_str()) == 0)
+                    return LetterRoot(i);
+                if (!haveTarget) continue;
+                STORAGE_DEVICE_NUMBER dn{};
+                if (GetStorageDeviceNumber(dev, dn) &&
+                    dn.DeviceType == target.DeviceType &&
+                    dn.DeviceNumber == target.DeviceNumber)
+                {
+                    return LetterRoot(i);
+                }
+            }
+            return L"";
+        }
+
+        std::wstring QueryVirtualDiskPhysicalPath(VirtDiskApi& api, HANDLE hDisk)
+        {
+            wchar_t buf[MAX_PATH]{};
+            ULONG size = sizeof(buf);
+            if (api.getPhysicalPath(hDisk, &size, buf) != ERROR_SUCCESS) return L"";
+            return buf;
+        }
+
+        std::wstring FindNewDriveRoot(DWORD beforeMask)
+        {
+            DWORD now = GetLogicalDrives();
+            DWORD added = now & ~beforeMask;
+            // Prefer CD-ROM / removable letters (mounted ISO images appear as CD-ROM drives).
+            for (int pass = 0; pass < 2; ++pass)
+            {
+                for (int i = 0; i < 26; ++i)
+                {
+                    if (!(added & (1u << i))) continue;
+                    std::wstring root = LetterRoot(i);
+                    UINT t = GetDriveTypeW(root.c_str());
+                    if (pass == 0 && t != DRIVE_CDROM && t != DRIVE_REMOVABLE) continue;
+                    return root;
+                }
+            }
+            return L"";
+        }
+
+        std::wstring MountViaShellVerb(std::wstring const& imagePath)
+        {
+            DWORD before = GetLogicalDrives();
+            SHELLEXECUTEINFOW sei{};
+            sei.cbSize = sizeof(sei);
+            sei.fMask = SEE_MASK_FLAG_NO_UI | SEE_MASK_NOASYNC;
+            sei.lpVerb = L"mount";
+            sei.lpFile = imagePath.c_str();
+            sei.nShow = SW_HIDE;
+            if (!ShellExecuteExW(&sei)) return L"";
+            for (int i = 0; i < 40; ++i)
+            {
+                std::wstring root = FindNewDriveRoot(before);
+                if (!root.empty()) return root;
+                Sleep(150);
+            }
+            return L"";
+        }
+    }
+
+    bool FileSystemService::IsMountableDiskImage(std::wstring const& path)
+    {
+        if (path.empty()) return false;
+        std::wstring ext = LowerExt(path);
+        if (ext != L".iso" && ext != L".img" && ext != L".vhd" && ext != L".vhdx") return false;
+        std::error_code ec;
+        return std::filesystem::is_regular_file(path, ec);
+    }
+
+    std::wstring FileSystemService::MountDiskImageAndGetDriveRoot(std::wstring const& imagePath)
+    {
+        std::wstring ext = LowerExt(imagePath);
+        bool isOptical = (ext == L".iso" || ext == L".img");
+        VirtDiskApi& api = GetVirtDiskApi();
+        std::wstring result;
+
+        if (api.Ok())
+        {
+            VIRTUAL_STORAGE_TYPE storage{};
+            storage.VendorId = GUID{ 0xec984aec, 0xa0f9, 0x47e9, { 0x90, 0x1f, 0x71, 0x41, 0x5a, 0x66, 0x34, 0x5b } }; // MICROSOFT
+            storage.DeviceId = isOptical ? VIRTUAL_STORAGE_TYPE_DEVICE_ISO
+                              : (ext == L".vhdx" ? VIRTUAL_STORAGE_TYPE_DEVICE_VHDX : VIRTUAL_STORAGE_TYPE_DEVICE_VHD);
+
+            OPEN_VIRTUAL_DISK_PARAMETERS openParams{};
+            openParams.Version = OPEN_VIRTUAL_DISK_VERSION_1;
+            openParams.Version1.RWDepth = OPEN_VIRTUAL_DISK_RW_DEPTH_DEFAULT;
+
+            VIRTUAL_DISK_ACCESS_MASK access = static_cast<VIRTUAL_DISK_ACCESS_MASK>(
+                (isOptical ? VIRTUAL_DISK_ACCESS_ATTACH_RO : VIRTUAL_DISK_ACCESS_ATTACH_RW) | VIRTUAL_DISK_ACCESS_GET_INFO);
+
+            HANDLE hDisk = INVALID_HANDLE_VALUE;
+            DWORD err = api.open(&storage, imagePath.c_str(), access, OPEN_VIRTUAL_DISK_FLAG_NONE, &openParams, &hDisk);
+            if (err != ERROR_SUCCESS && !isOptical)
+            {
+                // Read-only VHD/VHDX files can still be attached read-only.
+                access = static_cast<VIRTUAL_DISK_ACCESS_MASK>(VIRTUAL_DISK_ACCESS_ATTACH_RO | VIRTUAL_DISK_ACCESS_GET_INFO);
+                err = api.open(&storage, imagePath.c_str(), access, OPEN_VIRTUAL_DISK_FLAG_NONE, &openParams, &hDisk);
+            }
+
+            if (err == ERROR_SUCCESS && hDisk != INVALID_HANDLE_VALUE)
+            {
+                DWORD before = GetLogicalDrives();
+                // Already attached? Then its physical device already maps to a drive letter.
+                std::wstring physical = QueryVirtualDiskPhysicalPath(api, hDisk);
+                if (!physical.empty())
+                    result = FindDriveRootForPhysicalPath(physical);
+
+                if (result.empty())
+                {
+                    ATTACH_VIRTUAL_DISK_FLAG flags = static_cast<ATTACH_VIRTUAL_DISK_FLAG>(
+                        ATTACH_VIRTUAL_DISK_FLAG_PERMANENT_LIFETIME | (isOptical ? ATTACH_VIRTUAL_DISK_FLAG_READ_ONLY : 0));
+                    DWORD aerr = api.attach(hDisk, nullptr, flags, 0, nullptr, nullptr);
+                    if (aerr != ERROR_SUCCESS && !isOptical &&
+                        (aerr == ERROR_ACCESS_DENIED || aerr == ERROR_WRITE_PROTECT))
+                    {
+                        flags = static_cast<ATTACH_VIRTUAL_DISK_FLAG>(ATTACH_VIRTUAL_DISK_FLAG_PERMANENT_LIFETIME | ATTACH_VIRTUAL_DISK_FLAG_READ_ONLY);
+                        aerr = api.attach(hDisk, nullptr, flags, 0, nullptr, nullptr);
+                    }
+
+                    // Wait (up to ~6s) for Windows to assign the drive letter.
+                    for (int i = 0; i < 40 && result.empty(); ++i)
+                    {
+                        physical = QueryVirtualDiskPhysicalPath(api, hDisk);
+                        if (!physical.empty())
+                            result = FindDriveRootForPhysicalPath(physical);
+                        if (result.empty())
+                            result = FindNewDriveRoot(before);
+                        if (result.empty()) Sleep(150);
+                    }
+                }
+                CloseHandle(hDisk);
+            }
+        }
+
+        if (result.empty())
+            result = MountViaShellVerb(imagePath);
+        return result;
     }
 
 }
