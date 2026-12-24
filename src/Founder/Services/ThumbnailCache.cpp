@@ -1,5 +1,6 @@
 #include "pch.h"
 #include "ThumbnailCache.h"
+#include "ZipService.h"
 #include <commoncontrols.h>
 #include <wincodec.h>
 
@@ -1059,7 +1060,23 @@ namespace FounderCore
         std::wstring ext = ToLowerExt(path);
         bool isMediaPreview = false;
 
-        if (isDirectory)
+        if (ZipService::IsZipVirtualPath(path))
+        {
+            if (isDirectory)
+            {
+                decoded = DecodeAttributeOnlySystemIcon(L"folder", FILE_ATTRIBUTE_DIRECTORY, sizePx);
+            }
+            else
+            {
+                std::wstring zipFile, rel;
+                std::wstring zExt;
+                if (ZipService::ParseZipVirtualPath(path, zipFile, rel))
+                    zExt = ToLowerExt(rel);
+                std::wstring virtualName = zExt.empty() ? L"file" : (L"file" + zExt);
+                decoded = DecodeAttributeOnlySystemIcon(virtualName, FILE_ATTRIBUTE_NORMAL, sizePx);
+            }
+        }
+        else if (isDirectory)
         {
             DWORD folderAttrs = GetFileAttributesW(path.c_str());
             bool isReparseOrInaccessible = (folderAttrs == INVALID_FILE_ATTRIBUTES) ||
