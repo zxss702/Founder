@@ -326,6 +326,8 @@ namespace FounderCore
                    ext == L".wmv" || ext == L".webm" || ext == L".m4v" || ext == L".pdf";
         }
 
+        void CenterLegacyTopLeftIcon(DecodedThumbnail& thumb);
+
         // Convert an HICON into a 32-bit transparent BGRA DecodedThumbnail at exact outSize
         std::shared_ptr<DecodedThumbnail> RenderIconToThumbnail(HICON hIcon, int sizePx)
         {
@@ -357,12 +359,126 @@ namespace FounderCore
                 result->height = outSize;
                 result->bgraPixels.resize(static_cast<size_t>(outSize) * outSize * 4);
                 memcpy(result->bgraPixels.data(), bits, result->bgraPixels.size());
+                CenterLegacyTopLeftIcon(*result);
             }
 
             if (dib) DeleteObject(dib);
             if (memDc) DeleteDC(memDc);
             ReleaseDC(nullptr, screenDc);
             return result;
+        }
+
+
+        // Windows SHIL_JUMBO (256x256) returns legacy small icons (16/32/48 px) pasted at (0, 0)
+        // inside a transparent 256x256 canvas. Detect that top-left placement and redraw the icon
+        // content centered (and scaled up) so it matches normal full-size Fluent file icons.
+        void CenterLegacyTopLeftIcon(DecodedThumbnail& thumb)
+        {
+            const int w = thumb.width;
+            const int h = thumb.height;
+            if (w < 64 || h < 64) return;
+            auto& px = thumb.bgraPixels;
+            if (px.size() < static_cast<size_t>(w) * h * 4) return;
+
+            auto alphaAt = [&](int x, int y) -> uint8_t { return px[(static_cast<size_t>(y) * w + x) * 4 + 3]; };
+
+            int minX = w, minY = h, maxX = -1, maxY = -1;
+            for (int y = 0; y < h; ++y)
+            {
+                for (int x = 0; x < w; ++x)
+                {
+                    if (alphaAt(x, y) > 8)
+                    {
+                        if (x < minX) minX = x;
+                        if (x > maxX) maxX = x;
+                        if (y < minY) minY = y;
+                        if (y > maxY) maxY = y;
+                    }
+                }
+            }
+            if (maxX < minX || maxY < minY) return;
+
+            const int bw = maxX - minX + 1;
+            const int bh = maxY - minY + 1;
+            const int maxDim = std::max(bw, bh);
+            const int canvas = std::min(w, h);
+
+            // Only legacy small-icon sizes (<= 48 px source, allow a little anti-aliased padding)
+            if (maxDim > canvas * 52 / 100) return;
+            // Content must be stuck toward the top-left: its box must not reach the canvas center
+            if (maxX >= w / 2 || maxY >= h / 2) return;
+            // ... and must start near the top-left corner
+            if (minX > w / 8 || minY > h / 8) return;
+
+            const int side = maxDim;
+            const int margin = std::max(1, static_cast<int>(std::lround(canvas * 0.09)));
+            const int target = std::max(1, canvas - 2 * margin);
+            const int dstX0 = (w - target) / 2;
+            const int dstY0 = (h - target) / 2;
+
+            // Square crop centered on the content bounding box
+            const double cropSide = static_cast<double>(side);
+            const double cropX = minX + bw / 2.0 - cropSide / 2.0;
+            const double cropY = minY + bh / 2.0 - cropSide / 2.0;
+            const double scale = cropSide / static_cast<double>(target);
+
+            auto cubic = [](double t) -> double
+            {
+                t = std::abs(t);
+                constexpr double a = -0.5; // Catmull-Rom
+                if (t <= 1.0) return (a + 2.0) * t * t * t - (a + 3.0) * t * t + 1.0;
+                if (t < 2.0) return a * t * t * t - 5.0 * a * t * t + 8.0 * a * t - 4.0 * a;
+                return 0.0;
+            };
+
+            std::vector<uint8_t> out(static_cast<size_t>(w) * h * 4, 0);
+            for (int dy = 0; dy < target; ++dy)
+            {
+                double sy = cropY + (dy + 0.5) * scale - 0.5;
+                int iy = static_cast<int>(std::floor(sy));
+                double fy = sy - iy;
+                for (int dx = 0; dx < target; ++dx)
+                {
+                    double sx = cropX + (dx + 0.5) * scale - 0.5;
+                    int ix = static_cast<int>(std::floor(sx));
+                    double fx = sx - ix;
+
+                    double acc[4] = { 0, 0, 0, 0 };
+                    double wsum = 0;
+                    for (int m = -1; m <= 2; ++m)
+                    {
+                        double wy = cubic(m - fy);
+                        int yy = std::clamp(iy + m, minY, maxY);
+                        for (int n = -1; n <= 2; ++n)
+                        {
+                            double wx = cubic(n - fx);
+                            double wgt = wx * wy;
+                            if (wgt == 0.0) continue;
+                            int xx = std::clamp(ix + n, minX, maxX);
+                            size_t si = (static_cast<size_t>(yy) * w + xx) * 4;
+                            double al = px[si + 3];
+                            // Weight color by alpha so transparent pixels do not bleed dark fringes
+                            acc[0] += wgt * px[si + 0] * al;
+                            acc[1] += wgt * px[si + 1] * al;
+                            acc[2] += wgt * px[si + 2] * al;
+                            acc[3] += wgt * al;
+                            wsum += wgt;
+                        }
+                    }
+                    if (wsum == 0.0) continue;
+                    double a = acc[3] / wsum;
+                    size_t di = (static_cast<size_t>(dstY0 + dy) * w + (dstX0 + dx)) * 4;
+                    if (a <= 0.5 || acc[3] <= 0.0)
+                    {
+                        continue;
+                    }
+                    out[di + 0] = static_cast<uint8_t>(std::clamp(acc[0] / acc[3], 0.0, 255.0));
+                    out[di + 1] = static_cast<uint8_t>(std::clamp(acc[1] / acc[3], 0.0, 255.0));
+                    out[di + 2] = static_cast<uint8_t>(std::clamp(acc[2] / acc[3], 0.0, 255.0));
+                    out[di + 3] = static_cast<uint8_t>(std::clamp(a, 0.0, 255.0));
+                }
+            }
+            px.swap(out);
         }
 
         // Extract an icon directly from an exe/dll/ico resource (100% overlay-free)
