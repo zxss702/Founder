@@ -360,7 +360,85 @@ namespace FounderCore
                 result->height = outSize;
                 result->bgraPixels.resize(static_cast<size_t>(outSize) * outSize * 4);
                 memcpy(result->bgraPixels.data(), bits, result->bgraPixels.size());
-                CenterLegacyTopLeftIcon(*result);
+
+                // Legacy 24-bit / mask icons can be drawn by DrawIconEx with an all-zero alpha
+                // channel. Such a bitmap is fully transparent = an invisible (blank white) tile.
+                // Rebuild alpha from the 1-bit mask, or force opaque when the mask says nothing.
+                {
+                    auto& px = result->bgraPixels;
+                    bool anyAlpha = false;
+                    bool anyColor = false;
+                    for (size_t i = 0; i < px.size(); i += 4)
+                    {
+                        if (px[i + 3] != 0) { anyAlpha = true; break; }
+                        if (px[i] || px[i + 1] || px[i + 2]) anyColor = true;
+                    }
+                    if (!anyAlpha)
+                    {
+                        bool maskApplied = false;
+                        ICONINFO ii{};
+                        if (anyColor && GetIconInfo(hIcon, &ii))
+                        {
+                            if (ii.hbmMask)
+                            {
+                                BITMAP mbm{};
+                                GetObjectW(ii.hbmMask, sizeof(mbm), &mbm);
+                                int mw = mbm.bmWidth;
+                                int mh = ii.hbmColor ? mbm.bmHeight : mbm.bmHeight / 2;
+                                if (mw > 0 && mh > 0)
+                                {
+                                    std::vector<uint8_t> maskBits(static_cast<size_t>(mw) * mh * 4, 0);
+                                    BITMAPINFO mbmi{};
+                                    mbmi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+                                    mbmi.bmiHeader.biWidth = mw;
+                                    mbmi.bmiHeader.biHeight = -mh;
+                                    mbmi.bmiHeader.biPlanes = 1;
+                                    mbmi.bmiHeader.biBitCount = 32;
+                                    mbmi.bmiHeader.biCompression = BI_RGB;
+                                    HDC mdc = GetDC(nullptr);
+                                    int got = GetDIBits(mdc, ii.hbmMask, 0, mh, maskBits.data(), &mbmi, DIB_RGB_COLORS);
+                                    ReleaseDC(nullptr, mdc);
+                                    if (got != 0)
+                                    {
+                                        size_t transparentCount = 0;
+                                        for (int y = 0; y < outSize; ++y)
+                                        {
+                                            int my = std::min(mh - 1, y * mh / outSize);
+                                            for (int x = 0; x < outSize; ++x)
+                                            {
+                                                int mx = std::min(mw - 1, x * mw / outSize);
+                                                size_t mi = (static_cast<size_t>(my) * mw + mx) * 4;
+                                                bool transparent = (maskBits[mi] | maskBits[mi + 1] | maskBits[mi + 2]) != 0;
+                                                size_t di = (static_cast<size_t>(y) * outSize + x) * 4;
+                                                if (transparent) { px[di] = px[di + 1] = px[di + 2] = 0; px[di + 3] = 0; ++transparentCount; }
+                                                else px[di + 3] = 255;
+                                            }
+                                        }
+                                        // A mask that hides everything would blank the icon again
+                                        maskApplied = transparentCount < static_cast<size_t>(outSize) * outSize;
+                                        if (!maskApplied)
+                                            for (size_t i = 3; i < px.size(); i += 4) px[i] = 255;
+                                        maskApplied = true;
+                                    }
+                                }
+                            }
+                            if (ii.hbmMask) DeleteObject(ii.hbmMask);
+                            if (ii.hbmColor) DeleteObject(ii.hbmColor);
+                        }
+                        if (!maskApplied)
+                        {
+                            if (!anyColor)
+                            {
+                                result = nullptr; // nothing drawn at all -> let caller fall back
+                            }
+                            else
+                            {
+                                for (size_t i = 3; i < px.size(); i += 4) px[i] = 255;
+                            }
+                        }
+                    }
+                }
+                if (result) CenterLegacyTopLeftIcon(*result);
             }
 
             if (dib) DeleteObject(dib);
@@ -1245,6 +1323,16 @@ namespace FounderCore
 
         if (!anyNonZeroAlpha)
         {
+            bool anyColor = false;
+            for (size_t i = 0; i < totalBytes; i += 4)
+            {
+                if (px[i] || px[i + 1] || px[i + 2]) { anyColor = true; break; }
+            }
+            if (!anyColor && totalBytes > 0)
+            {
+                // Completely empty bitmap: never hand back an invisible tile
+                return nullptr;
+            }
             for (size_t i = 3; i < totalBytes; i += 4)
                 px[i] = 255;
         }
