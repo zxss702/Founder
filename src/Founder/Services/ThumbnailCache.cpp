@@ -13,6 +13,13 @@ namespace FounderCore
     namespace
     {
 
+        // Sentinel meaning "request was dropped from the queue, not decoded and not failed".
+        std::shared_ptr<DecodedThumbnail> MakeDroppedMarker()
+        {
+            static auto marker = std::make_shared<DecodedThumbnail>();
+            return marker;
+        }
+
         std::mutex& ShellImageListMutex()
         {
             static std::mutex m;
@@ -1108,11 +1115,18 @@ namespace FounderCore
         std::function<void(std::shared_ptr<DecodedThumbnail>)> onDecoded)
     {
         if (m_stop.load()) return;
+        Request dropped;
+        bool hasDropped = false;
         {
             std::lock_guard<std::mutex> lock(m_queueMutex);
-            if (m_queue.size() > 1024)
+            if (m_queue.size() > 4096)
             {
+                // Drop the oldest (lowest priority under LIFO) queued request, but tell its
+                // owner with the dropped marker so the item is never left silently blank;
+                // the visible-tile sweep re-requests it when it is on screen.
+                dropped = std::move(m_queue.front());
                 m_queue.pop_front();
+                hasDropped = true;
             }
             m_queue.push_back(Request{
                 std::move(path),
@@ -1126,6 +1140,11 @@ namespace FounderCore
             });
         }
         m_queueCv.notify_one();
+        // Notify outside the queue lock
+        if (hasDropped && dropped.onDecoded && (!dropped.activeGen || dropped.activeGen->load() == dropped.generation))
+        {
+            dropped.onDecoded(MakeDroppedMarker());
+        }
     }
 
     std::shared_ptr<DecodedThumbnail> ThumbnailCache::DecodeShellThumbnail(
@@ -1431,7 +1450,7 @@ namespace FounderCore
             }
 
             if (req.activeGen && req.activeGen->load() != req.generation)
-                continue;
+                continue; // superseded folder: its items are gone, nothing to report
 
             auto key = MakeKey(req.path, req.sizeBucket, req.modifiedTicks, req.tagTintArgb);
             auto cached = TryGetCached(req.path, req.sizeBucket, req.modifiedTicks, req.tagTintArgb);
@@ -1445,7 +1464,9 @@ namespace FounderCore
                 }
             }
 
-            if (cached && req.onDecoded && (!req.activeGen || req.activeGen->load() == req.generation))
+            // ALWAYS report back, even when decoding failed (nullptr), so the UI can show the
+            // fallback icon instead of leaving the tile blank white forever.
+            if (req.onDecoded && (!req.activeGen || req.activeGen->load() == req.generation))
             {
                 req.onDecoded(std::move(cached));
             }
