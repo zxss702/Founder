@@ -74,6 +74,12 @@ namespace FounderCore
             std::shared_ptr<std::atomic<uint64_t>> activeGen,
             std::function<void(std::shared_ptr<DecodedThumbnail>)> onDecoded);
 
+        // True when a callback payload is the "dropped from queue" sentinel (width == 0, empty pixels)
+        static bool IsDroppedMarker(std::shared_ptr<DecodedThumbnail> const& d) noexcept
+        {
+            return d && d->width == 0 && d->height == 0 && d->bgraPixels.empty();
+        }
+
         // Convert decoded premultiplied BGRA buffer into a WinUI WriteableBitmap (fast memcpy on UI thread)
         static winrt::Microsoft::UI::Xaml::Media::ImageSource CreateImageSourceOnUIThread(DecodedThumbnail const& thumb);
 
