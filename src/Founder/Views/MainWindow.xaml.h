@@ -37,6 +37,8 @@ namespace winrt::Founder::implementation
         void OnSortModeClick(winrt::Windows::Foundation::IInspectable const&, winrt::Microsoft::UI::Xaml::RoutedEventArgs const&);
         void OnSortAscClick(winrt::Windows::Foundation::IInspectable const&, winrt::Microsoft::UI::Xaml::RoutedEventArgs const&);
         void OnSortDescClick(winrt::Windows::Foundation::IInspectable const&, winrt::Microsoft::UI::Xaml::RoutedEventArgs const&);
+        void OnUseViewSortAsDefaultsClick(winrt::Windows::Foundation::IInspectable const&, winrt::Microsoft::UI::Xaml::RoutedEventArgs const&);
+        void OnResetFolderViewSortClick(winrt::Windows::Foundation::IInspectable const&, winrt::Microsoft::UI::Xaml::RoutedEventArgs const&);
         void OnSortByNameClick(winrt::Windows::Foundation::IInspectable const&, winrt::Microsoft::UI::Xaml::RoutedEventArgs const&);
         void OnSortByDateClick(winrt::Windows::Foundation::IInspectable const&, winrt::Microsoft::UI::Xaml::RoutedEventArgs const&);
         void OnSortByCreatedClick(winrt::Windows::Foundation::IInspectable const&, winrt::Microsoft::UI::Xaml::RoutedEventArgs const&);
@@ -122,7 +124,8 @@ namespace winrt::Founder::implementation
         void OnIconGridPointerCaptureLost(winrt::Windows::Foundation::IInspectable const&, winrt::Microsoft::UI::Xaml::Input::PointerRoutedEventArgs const& e);
 
         // Drag & Drop (External StorageItems + Folder Drop-Target Highlight + Sidebar)
-        void OnItemsDragStarting(winrt::Windows::Foundation::IInspectable const&, winrt::Microsoft::UI::Xaml::Controls::DragItemsStartingEventArgs const& e);
+        void OnItemsDragStarting(winrt::Windows::Foundation::IInspectable const& sender, winrt::Microsoft::UI::Xaml::Controls::DragItemsStartingEventArgs const& e);
+        void OnItemsDragCompleted(winrt::Microsoft::UI::Xaml::Controls::ListViewBase const&, winrt::Microsoft::UI::Xaml::Controls::DragItemsCompletedEventArgs const& e);
         void OnItemDragOver(winrt::Windows::Foundation::IInspectable const& sender, winrt::Microsoft::UI::Xaml::DragEventArgs const& e);
         void OnItemDragLeave(winrt::Windows::Foundation::IInspectable const& sender, winrt::Microsoft::UI::Xaml::DragEventArgs const& e);
         winrt::fire_and_forget OnItemDrop(winrt::Windows::Foundation::IInspectable const& sender, winrt::Microsoft::UI::Xaml::DragEventArgs const& e);
@@ -159,6 +162,9 @@ namespace winrt::Founder::implementation
         void ApplyListColumnWidthsToRow(winrt::Microsoft::UI::Xaml::DependencyObject const& rowRoot);
         void SyncAllListRowColumnWidths();
         void SyncSortMenuCheckmarks();
+        void RememberCurrentFolderViewMode();
+        void RememberCurrentFolderSort();
+        void ApplyResolvedViewModeForPopulatedFolder();
         void PopulateSortSubMenu(winrt::Microsoft::UI::Xaml::Controls::MenuFlyoutSubItem const& sub);
         void AnimateSidebarReorderGap(winrt::Microsoft::UI::Xaml::Controls::ListView const& lv, int count, int sourceIndex, int targetIndex);
         void ResetSidebarReorderGap(winrt::Microsoft::UI::Xaml::Controls::ListView const& lv, int count);
@@ -206,10 +212,17 @@ namespace winrt::Founder::implementation
         void CancelInlineRename(winrt::Founder::FileItem const& item);
         void ShowItemContextMenu(winrt::Microsoft::UI::Xaml::FrameworkElement const& target, winrt::Windows::Foundation::Point pt, winrt::Founder::FileItem const& item);
         void ShowCanvasContextMenu(winrt::Microsoft::UI::Xaml::FrameworkElement const& target, winrt::Windows::Foundation::Point pt);
-        void UpdateMarqueeSelection(winrt::Windows::Foundation::Rect const& rect);
+        void UpdateMarqueeVisualAndSelection();
+        void UpdateMarqueeSelection(winrt::Windows::Foundation::Rect const& contentRect);
         void EndMarqueeSelection();
+        bool IsPointerAutoScrollSuppressed() const;
+        void AttachNoPointerAutoScrollHook(winrt::Microsoft::UI::Xaml::Controls::ListViewBase const& view);
+        void ArmClickScrollLock(winrt::Microsoft::UI::Xaml::Controls::ScrollViewer const& sv, uint64_t durationMs = 350);
+        void ClearClickScrollLock();
         void ShowTitlePathJumpMenu();
         void CollapseSearchIfEmpty();
+        void CancelActiveSearch();
+        void RunSearchAsync(std::wstring const& query, bool forceFullReload);
         void OpenGoToFolderOverlay();
         void CloseGoToFolderOverlay(bool restoreFocus = true);
         void RefreshGoToFolderSuggestions(std::wstring const& rawInput);
@@ -236,6 +249,10 @@ namespace winrt::Founder::implementation
         std::wstring m_populatedPath;
         int m_sortColumn{ 0 };
         bool m_sortAsc{ true };
+        bool m_isApplyingFolderPrefs{ false };          // true while navigation applies resolved per-folder prefs (never writes back)
+        bool m_hasPendingFolderViewApply{ false };      // apply resolved view mode together with the new folder content
+        int m_pendingFolderViewMode{ 0 };
+        bool m_skipMillerRebuildInApplyViewMode{ false };
         std::shared_ptr<std::atomic<uint64_t>> m_activeGen{ std::make_shared<std::atomic<uint64_t>>(0) };
         std::shared_ptr<std::atomic<uint64_t>> m_thumbGen{ std::make_shared<std::atomic<uint64_t>>(1) };
         struct PendingThumbUpdate
@@ -249,6 +266,17 @@ namespace winrt::Founder::implementation
         std::vector<PendingThumbUpdate> m_pendingThumbs;
         std::atomic<bool> m_thumbFlushScheduled{ false };
         void FlushPendingThumbnails();
+        // Scroll recovery: re-request / re-sync thumbnails of realized visible tiles so fast
+        // scrolling can never leave permanently blank tiles behind.
+        void EnsureThumbnailScrollRecoveryHooks();
+        void ScheduleVisibleThumbnailSweep();
+        void SweepVisibleRealizedThumbnails();
+        void SyncContainerThumbnailVisual(winrt::Microsoft::UI::Xaml::DependencyObject const& container, winrt::Founder::FileItem const& item);
+        bool m_thumbScrollHooksAttached{ false };
+        bool m_thumbHookIcon{ false };
+        bool m_thumbHookList{ false };
+        bool m_thumbHookGallery{ false };
+        winrt::Microsoft::UI::Xaml::DispatcherTimer m_thumbSweepTimer{ nullptr };
         size_t m_settingsSubId{ 0 };
         ::FounderCore::DirectoryWatcher m_watcher;
         ULONG m_recycleBinNotifyId{ 0 };
@@ -258,7 +286,9 @@ namespace winrt::Founder::implementation
         std::atomic<bool> m_recycleBinFsRunning{ false };
         int64_t m_recycleBinSnapshotItems{ -1 };
         int64_t m_recycleBinSnapshotBytes{ -1 };
-        std::atomic<bool> m_cancelSearch{ false };
+        std::shared_ptr<std::atomic<bool>> m_searchCancelToken{ std::make_shared<std::atomic<bool>>(false) };
+        winrt::Microsoft::UI::Xaml::DispatcherTimer m_searchDebounceTimer{ nullptr };
+        bool m_suppressSearchTextChanged{ false };
         std::wstring m_selectedMillerPath;
         HWND m_hwnd{ nullptr };
 
@@ -299,6 +329,10 @@ namespace winrt::Founder::implementation
         bool m_lastTintFolders{ false };
         bool m_searchExpanded{ false };
         uint64_t m_lastPointerPressTick{ 0 };
+        winrt::Microsoft::UI::Xaml::Controls::ScrollViewer m_clickScrollLockView{ nullptr };
+        double m_clickScrollLockOffset{ 0.0 };
+        uint64_t m_clickScrollLockUntilTick{ 0 };
+        bool m_restoringClickScrollLock{ false };
 
         // List view folder expansion state
         std::unordered_set<std::wstring> m_expandedListFolders;
@@ -336,6 +370,7 @@ namespace winrt::Founder::implementation
         bool m_isMarqueeDragging{ false };
         uint32_t m_marqueePointerId{ 0 };
         winrt::Windows::Foundation::Point m_marqueeStart{};
+        winrt::Windows::Foundation::Point m_marqueeStartContent{};
         winrt::Windows::Foundation::Point m_marqueeCurrentPos{};
         bool m_marqueeAdditive{ false };
         std::vector<winrt::Founder::FileItem> m_marqueeBaseSelection;

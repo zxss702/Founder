@@ -158,6 +158,7 @@
     <ClInclude Include="Services\OfficePreviewParser.h" />
     <ClInclude Include="Services\ZipService.h" />
     <ClInclude Include="Services\DesktopQuickLookService.h" />
+    <ClInclude Include="Services\DragFlockOverlay.h" />
   </ItemGroup>
   <ItemGroup>
     <ClCompile Include="pch.cpp">
@@ -200,6 +201,7 @@
     <ClCompile Include="Services\OfficePreviewParser.cpp" />
     <ClCompile Include="Services\ZipService.cpp" />
     <ClCompile Include="Services\DesktopQuickLookService.cpp" />
+    <ClCompile Include="Services\DragFlockOverlay.cpp" />
     <ClCompile Include="$(GeneratedFilesDir)module.g.cpp" />
   </ItemGroup>
   <Import Project="$(VCTargetsPath)\Microsoft.Cpp.targets" />

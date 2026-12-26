@@ -303,6 +303,9 @@
                                     <ToggleMenuFlyoutItem x:Name="MoreSortDescItem" Text="降序" Click="OnSortDescClick" />
                                 </MenuFlyoutSubItem>
                                 <MenuFlyoutSeparator />
+                                <MenuFlyoutItem x:Name="MoreUseAsDefaultsItem" Text="设为默认" Click="OnUseViewSortAsDefaultsClick" />
+                                <MenuFlyoutItem x:Name="MoreResetFolderDefaultsItem" Text="恢复默认" Click="OnResetFolderViewSortClick" />
+                                <MenuFlyoutSeparator />
                                 <MenuFlyoutItem x:Name="MoreSettingsItem" Text="Founder 设置" Click="OnOpenSettingsClick">
                                     <MenuFlyoutItem.Icon>
                                         <FontIcon Glyph="&#xE713;" />
@@ -365,6 +368,7 @@
                           PointerCaptureLost="OnIconGridPointerCaptureLost"
                           CanDragItems="True"
                           DragItemsStarting="OnItemsDragStarting"
+                          DragItemsCompleted="OnItemsDragCompleted"
                           ContainerContentChanging="OnContainerContentChanging">
                     <GridView.ItemContainerTransitions>
                         <TransitionCollection />
@@ -496,6 +500,7 @@
                               RightTapped="OnItemRightTapped"
                               CanDragItems="True"
                               DragItemsStarting="OnItemsDragStarting"
+                              DragItemsCompleted="OnItemsDragCompleted"
                               ContainerContentChanging="OnContainerContentChanging">
                         <ListView.ItemContainerTransitions>
                             <TransitionCollection />
@@ -622,6 +627,7 @@
                               SelectionMode="Single"
                               CanDragItems="True"
                               DragItemsStarting="OnItemsDragStarting"
+                              DragItemsCompleted="OnItemsDragCompleted"
                               SelectionChanged="OnGallerySelectionChanged"
                               DoubleTapped="OnItemDoubleTapped"
                               RightTapped="OnItemRightTapped"

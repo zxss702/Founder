@@ -18,6 +18,7 @@
 #include "Win11ContextMenuService.h"
 #include "FluentMotion.h"
 #include "ZipService.h"
+#include "DragFlockOverlay.h"
 
 using namespace winrt;
 using namespace Microsoft::UI::Xaml;
@@ -465,14 +466,63 @@ constexpr UINT kRecycleBinFsChangedMsg = WM_APP + 0x43;
         IconGridView().Loaded([this](auto&&, auto&&)
         {
             UpdateSymmetricIconGrid(IconGridView().ActualWidth());
+            EnsureThumbnailScrollRecoveryHooks();
+        });
+        FileListView().Loaded([this](auto&&, auto&&)
+        {
+            EnsureThumbnailScrollRecoveryHooks();
+        });
+        GalleryFilmstrip().Loaded([this](auto&&, auto&&)
+        {
+            EnsureThumbnailScrollRecoveryHooks();
         });
 
         // macOS Finder behavior: clicking a partially visible item selects it in place WITHOUT auto-scrolling
         ViewsHost().AddHandler(
             UIElement::PointerPressedEvent(),
+            box_value(Input::PointerEventHandler([this](IInspectable const&, Input::PointerRoutedEventArgs const& e)
+            {
+                auto orig = e.OriginalSource().try_as<DependencyObject>();
+                if (FindAncestor<Primitives::ScrollBar>(orig))
+                {
+                    ClearClickScrollLock();
+                    return;
+                }
+                m_lastPointerPressTick = GetTickCount64();
+                if (auto lvb = FindAncestor<ListViewBase>(orig))
+                {
+                    if (auto sv = FindChildScrollViewer(lvb))
+                        ArmClickScrollLock(sv, 450);
+                }
+            })),
+            true);
+        ViewsHost().AddHandler(
+            UIElement::PointerReleasedEvent(),
+            box_value(Input::PointerEventHandler([this](IInspectable const&, Input::PointerRoutedEventArgs const& e)
+            {
+                auto orig = e.OriginalSource().try_as<DependencyObject>();
+                if (FindAncestor<Primitives::ScrollBar>(orig))
+                {
+                    ClearClickScrollLock();
+                    return;
+                }
+                m_lastPointerPressTick = GetTickCount64();
+                if (m_clickScrollLockView && m_clickScrollLockUntilTick != 0)
+                {
+                    m_clickScrollLockUntilTick = GetTickCount64() + 300;
+                }
+                else if (auto lvb = FindAncestor<ListViewBase>(orig))
+                {
+                    if (auto sv = FindChildScrollViewer(lvb))
+                        ArmClickScrollLock(sv, 300);
+                }
+            })),
+            true);
+        ViewsHost().AddHandler(
+            UIElement::PointerWheelChangedEvent(),
             box_value(Input::PointerEventHandler([this](IInspectable const&, Input::PointerRoutedEventArgs const&)
             {
-                m_lastPointerPressTick = GetTickCount64();
+                ClearClickScrollLock();
             })),
             true);
         ViewsHost().AddHandler(
@@ -480,15 +530,41 @@ constexpr UINT kRecycleBinFsChangedMsg = WM_APP + 0x43;
             box_value(Input::KeyEventHandler([this](IInspectable const&, Input::KeyRoutedEventArgs const&)
             {
                 m_lastPointerPressTick = 0;
+                ClearClickScrollLock();
             })),
             true);
+        auto trackPointerFocus = [this](UIElement const& sender, Input::GettingFocusEventArgs const& args)
+        {
+            auto dev = args.InputDevice();
+            if (dev == Input::FocusInputDeviceKind::Mouse ||
+                dev == Input::FocusInputDeviceKind::Touch ||
+                dev == Input::FocusInputDeviceKind::Pen)
+            {
+                m_lastPointerPressTick = GetTickCount64();
+                if (auto lvb = sender.try_as<ListViewBase>())
+                {
+                    if (auto sv = FindChildScrollViewer(lvb))
+                        ArmClickScrollLock(sv, 450);
+                }
+            }
+            else if (dev == Input::FocusInputDeviceKind::Keyboard)
+            {
+                m_lastPointerPressTick = 0;
+                ClearClickScrollLock();
+            }
+        };
+        IconGridView().GettingFocus(trackPointerFocus);
+        FileListView().GettingFocus(trackPointerFocus);
+        GalleryFilmstrip().GettingFocus(trackPointerFocus);
+
         auto suppressPointerAutoScroll = [this](UIElement const&, BringIntoViewRequestedEventArgs const& args)
         {
-            if (m_lastPointerPressTick != 0 && (GetTickCount64() - m_lastPointerPressTick) < 350)
+            if (IsPointerAutoScrollSuppressed())
                 args.Handled(true);
         };
         IconGridView().BringIntoViewRequested(suppressPointerAutoScroll);
         FileListView().BringIntoViewRequested(suppressPointerAutoScroll);
+        GalleryFilmstrip().BringIntoViewRequested(suppressPointerAutoScroll);
 
         Activated([this](auto&&, WindowActivatedEventArgs const& e)
         {
@@ -511,6 +587,7 @@ constexpr UINT kRecycleBinFsChangedMsg = WM_APP + 0x43;
         Closed([this](auto&&, auto&&)
         {
             m_isClosing = true;
+            ::FounderCore::DragFlockOverlay::Instance().Stop();
             try
             {
                 if (auto root = RootGrid())
@@ -535,7 +612,7 @@ constexpr UINT kRecycleBinFsChangedMsg = WM_APP + 0x43;
             }
             m_watcher.Stop();
             StopRecycleBinWatcher();
-            m_cancelSearch.store(true);
+            CancelActiveSearch();
             if (m_hwnd)
             {
                 WINDOWPLACEMENT wp{ sizeof(wp) };
@@ -820,8 +897,26 @@ constexpr UINT kRecycleBinFsChangedMsg = WM_APP + 0x43;
             m_expandedListFolders.clear();
         auto& tab = CurrentTab();
         tab.currentPath = path;
+        CancelActiveSearch();
         tab.searchQuery.clear();
+
+        // Finder-style per-folder memory: global defaults overlaid with this folder's saved overrides.
+        // Applied without writing anything back; the view mode is switched when the new content arrives
+        // (ApplyResolvedViewModeForPopulatedFolder) so the old folder never flashes in the new view.
+        {
+            auto eff = ::FounderCore::SettingsStore::Instance().ResolveFolderView(path);
+            m_sortColumn = eff.sortColumn;
+            m_sortAsc = eff.sortAscending;
+            m_pendingFolderViewMode = eff.viewMode;
+            m_hasPendingFolderViewApply = true;
+            m_isApplyingFolderPrefs = true;
+            SyncSortMenuCheckmarks();
+            m_isApplyingFolderPrefs = false;
+        }
+        m_suppressSearchTextChanged = true;
         SearchBox().Text(L"");
+        m_suppressSearchTextChanged = false;
+        CollapseSearchIfEmpty();
 
         if (recordHistory)
         {
@@ -853,7 +948,11 @@ constexpr UINT kRecycleBinFsChangedMsg = WM_APP + 0x43;
             dq.TryEnqueue([weakThis]()
             {
                 if (auto strong = weakThis.get())
-                    strong->RefreshCurrentDirectory(L"", false);
+                {
+                    // Never let background folder changes wipe active search results or reset scroll!
+                    if (!strong->m_isClosing && strong->CurrentTab().searchQuery.empty())
+                        strong->RefreshCurrentDirectory(L"", false);
+                }
             });
         });
 
@@ -1166,6 +1265,13 @@ constexpr UINT kRecycleBinFsChangedMsg = WM_APP + 0x43;
 
     void MainWindow::RefreshCurrentDirectory(std::wstring const& selectFile, bool forceFullReload)
     {
+        // Keep active search results intact on sort/refresh/delete/settings changes instead of reverting to folder view.
+        if (!CurrentTab().searchQuery.empty())
+        {
+            RunSearchAsync(CurrentTab().searchQuery, forceFullReload);
+            return;
+        }
+
         auto const& s = ::FounderCore::SettingsStore::Instance().Get();
         auto const& tab = CurrentTab();
         std::wstring path = tab.currentPath;
@@ -1441,6 +1547,8 @@ constexpr UINT kRecycleBinFsChangedMsg = WM_APP + 0x43;
         RefreshAlternateRowStripes();
         if (toSelect)
         {
+            m_lastPointerPressTick = 0;
+            ClearClickScrollLock();
             IconGridView().SelectedItem(toSelect);
             FileListView().SelectedItem(toSelect);
             IconGridView().ScrollIntoView(toSelect);
@@ -1461,7 +1569,10 @@ constexpr UINT kRecycleBinFsChangedMsg = WM_APP + 0x43;
             return;
         }
 
+        bool folderChangedForView = (_wcsicmp(m_populatedPath.c_str(), dirPath.c_str()) != 0);
         m_populatedPath = dirPath;
+        if (folderChangedForView && dirPath.rfind(L"SEARCH:", 0) != 0)
+            ApplyResolvedViewModeForPopulatedFolder();
         uint64_t gen = m_activeGen->load();
         uint64_t newThumbGen = ++(*m_thumbGen);
         ::FounderCore::ThumbnailCache::Instance().CancelStaleRequests(m_thumbGen, newThumbGen);
@@ -1539,6 +1650,8 @@ constexpr UINT kRecycleBinFsChangedMsg = WM_APP + 0x43;
         }
         if (toSelect)
         {
+            m_lastPointerPressTick = 0;
+            ClearClickScrollLock();
             IconGridView().SelectedItem(toSelect);
             FileListView().SelectedItem(toSelect);
             GalleryFilmstrip().SelectedItem(toSelect);
@@ -1590,6 +1703,7 @@ constexpr UINT kRecycleBinFsChangedMsg = WM_APP + 0x43;
 
                 if (found)
                 {
+                    strong->m_lastPointerPressTick = 0;
                     strong->IconGridView().SelectedItem(found);
                     strong->FileListView().SelectedItem(found);
                     strong->IconGridView().ScrollIntoView(found);
@@ -1607,6 +1721,8 @@ constexpr UINT kRecycleBinFsChangedMsg = WM_APP + 0x43;
 
     void MainWindow::OnContainerContentChanging(ListViewBase const& sender, ContainerContentChangingEventArgs const& args)
     {
+        // Recycled container: never touch the FileItem's thumbnail here. The item keeps its
+        // decoded image, and the next time this container is bound the branch below re-syncs it.
         if (args.InRecycleQueue()) return;
         if (sender == FileListView() && args.ItemContainer())
         {
@@ -1620,6 +1736,14 @@ constexpr UINT kRecycleBinFsChangedMsg = WM_APP + 0x43;
             ? 48
             : std::clamp(static_cast<int>(std::round(160.0 * scale)), 160, 256);
 
+        if (item.Thumbnail())
+        {
+            // Container recycling in WinUI 3 can leave the realized Image out of sync with the
+            // item (blank tile although the item already owns its thumbnail). Push the item's
+            // current thumbnail/visibility straight into this container's visual tree.
+            SyncContainerThumbnailVisual(args.ItemContainer(), item);
+        }
+
         bool needsDecode = !item.Thumbnail();
         if (!needsDecode)
         {
@@ -1628,8 +1752,226 @@ constexpr UINT kRecycleBinFsChangedMsg = WM_APP + 0x43;
         }
         if (!needsDecode) return;
 
-        // Decode immediately for every realized container (ThumbnailCache LIFO queue prioritizes visible viewport items)
+        // Thumbnail still missing (never requested, dropped from the queue, or skipped):
+        // always (re-)request it at the current size bucket.
         RequestItemThumbnailLazy(item, sizeBucket, m_thumbGen->load());
+    }
+
+    void MainWindow::SyncContainerThumbnailVisual(DependencyObject const& container, winrt::Founder::FileItem const& item)
+    {
+        // Re-raise the item's thumbnail bindings so a recycled container's x:Bind Image/FontIcon
+        // re-reads the current Thumbnail / visibility. Never writes local values onto the
+        // elements, which would override (break) their x:Bind bindings.
+        (void)container;
+        if (!item) return;
+        if (auto t = item.Thumbnail())
+        {
+            item.Thumbnail(t);
+        }
+        else if (item.ThumbnailFailed())
+        {
+            item.ThumbnailFailed(false);
+            item.ThumbnailFailed(true);
+        }
+    }
+
+    void MainWindow::ArmClickScrollLock(ScrollViewer const& sv, uint64_t durationMs)
+    {
+        if (!sv || m_isMarqueeDragging) return;
+        uint64_t now = GetTickCount64();
+        if (m_clickScrollLockView == sv && m_clickScrollLockUntilTick > now)
+        {
+            // Keep the original pre-click offset; only extend the lock window.
+            m_clickScrollLockUntilTick = std::max(m_clickScrollLockUntilTick, now + durationMs);
+            return;
+        }
+        m_clickScrollLockView = sv;
+        m_clickScrollLockOffset = sv.VerticalOffset();
+        m_clickScrollLockUntilTick = now + durationMs;
+    }
+
+    void MainWindow::ClearClickScrollLock()
+    {
+        m_clickScrollLockUntilTick = 0;
+        m_clickScrollLockView = nullptr;
+    }
+
+    bool MainWindow::IsPointerAutoScrollSuppressed() const
+    {
+        if ((GetAsyncKeyState(VK_LBUTTON) & 0x8000) != 0 ||
+            (GetAsyncKeyState(VK_RBUTTON) & 0x8000) != 0 ||
+            (GetAsyncKeyState(VK_MBUTTON) & 0x8000) != 0)
+            return true;
+        return m_lastPointerPressTick != 0 && (GetTickCount64() - m_lastPointerPressTick) < 450;
+    }
+
+    void MainWindow::AttachNoPointerAutoScrollHook(ListViewBase const& view)
+    {
+        if (!view) return;
+        auto sv = FindChildScrollViewer(view);
+        if (!sv) return;
+        sv.BringIntoViewOnFocusChange(false);
+        auto weakThis = get_weak();
+
+        // 1. Intercept BringIntoViewRequested on ItemsPresenter (below ScrollViewer)
+        if (auto content = sv.Content().try_as<UIElement>())
+        {
+            content.BringIntoViewRequested([weakThis](UIElement const&, BringIntoViewRequestedEventArgs const& args)
+            {
+                if (auto strong = weakThis.get())
+                {
+                    if (strong->IsPointerAutoScrollSuppressed())
+                        args.Handled(true);
+                }
+            });
+        }
+
+        // 2. Hard-guard against direct internal ScrollIntoView / MakeVisible calls on PointerPressed/Released
+        auto enforceLock = [weakThis, sv](double targetOffset)
+        {
+            auto strong = weakThis.get();
+            if (!strong || strong->m_isClosing || strong->m_isMarqueeDragging || strong->m_restoringClickScrollLock)
+                return;
+            if (strong->m_clickScrollLockView != sv || strong->m_clickScrollLockUntilTick == 0)
+                return;
+            if (GetTickCount64() >= strong->m_clickScrollLockUntilTick)
+            {
+                strong->ClearClickScrollLock();
+                return;
+            }
+            if (std::abs(targetOffset - strong->m_clickScrollLockOffset) > 0.5)
+            {
+                strong->m_restoringClickScrollLock = true;
+                sv.ChangeView(nullptr, strong->m_clickScrollLockOffset, nullptr, true);
+                strong->m_restoringClickScrollLock = false;
+            }
+        };
+        sv.ViewChanging([enforceLock](IInspectable const&, ScrollViewerViewChangingEventArgs const& args)
+        {
+            if (auto next = args.NextView())
+                enforceLock(next.VerticalOffset());
+        });
+        sv.ViewChanged([enforceLock, sv](IInspectable const&, ScrollViewerViewChangedEventArgs const&)
+        {
+            enforceLock(sv.VerticalOffset());
+        });
+    }
+
+    void MainWindow::EnsureThumbnailScrollRecoveryHooks()
+    {
+        if (m_thumbScrollHooksAttached) return;
+        auto weakThis = get_weak();
+        bool all = true;
+        auto hook = [&](ListViewBase const& view, bool& attached)
+        {
+            if (attached) return;
+            auto sv = FindChildScrollViewer(view);
+            if (!sv) { all = false; return; }
+            attached = true;
+            AttachNoPointerAutoScrollHook(view);
+            sv.ViewChanged([weakThis](auto&&, ScrollViewerViewChangedEventArgs const&)
+            {
+                if (auto strong = weakThis.get())
+                {
+                    if (!strong->m_isClosing) strong->ScheduleVisibleThumbnailSweep();
+                }
+            });
+        };
+        hook(IconGridView(), m_thumbHookIcon);
+        hook(FileListView(), m_thumbHookList);
+        hook(GalleryFilmstrip(), m_thumbHookGallery);
+        if (all) m_thumbScrollHooksAttached = true;
+    }
+
+    void MainWindow::ScheduleVisibleThumbnailSweep()
+    {
+        if (!m_thumbSweepTimer)
+        {
+            m_thumbSweepTimer = DispatcherTimer();
+            m_thumbSweepTimer.Interval(std::chrono::milliseconds(120));
+            auto weakThis = get_weak();
+            m_thumbSweepTimer.Tick([weakThis](auto&&, auto&&)
+            {
+                if (auto strong = weakThis.get())
+                {
+                    strong->m_thumbSweepTimer.Stop();
+                    if (!strong->m_isClosing) strong->SweepVisibleRealizedThumbnails();
+                }
+            });
+        }
+        // Debounce: sweep shortly after scrolling settles (also runs during long flings)
+        m_thumbSweepTimer.Stop();
+        m_thumbSweepTimer.Start();
+    }
+
+    void MainWindow::SweepVisibleRealizedThumbnails()
+    {
+        if (!m_items) return;
+        int count = static_cast<int>(m_items.Size());
+        if (count <= 0) return;
+        double scale = RootGrid().XamlRoot() ? RootGrid().XamlRoot().RasterizationScale() : 1.0;
+        int iconBucket = std::clamp(static_cast<int>(std::round(160.0 * scale)), 160, 256);
+        uint64_t gen = m_thumbGen->load();
+
+        auto sweep = [&](ListViewBase const& view, int sizeBucket)
+        {
+            if (!view || view.Visibility() != Visibility::Visible) return;
+            int first = -1, last = -1;
+            if (auto panel = view.ItemsPanelRoot())
+            {
+                if (auto wrap = panel.try_as<ItemsWrapGrid>())
+                {
+                    first = wrap.FirstVisibleIndex();
+                    last = wrap.LastVisibleIndex();
+                }
+                else if (auto stack = panel.try_as<ItemsStackPanel>())
+                {
+                    first = stack.FirstVisibleIndex();
+                    last = stack.LastVisibleIndex();
+                }
+            }
+            if (first < 0 || last < 0)
+            {
+                first = 0;
+                last = count - 1;
+            }
+            first = std::max(0, first - 4);
+            last = std::min(count - 1, last + 4);
+
+            std::vector<winrt::Founder::FileItem> missing;
+            for (int i = first; i <= last; ++i)
+            {
+                auto container = view.ContainerFromIndex(i);
+                if (!container) continue; // not realized
+                auto item = view.ItemFromContainer(container).try_as<winrt::Founder::FileItem>();
+                if (!item) item = m_items.GetAt(static_cast<uint32_t>(i));
+                if (!item) continue;
+
+                if (item.Thumbnail())
+                {
+                    SyncContainerThumbnailVisual(container, item);
+                    bool tooSmall = false;
+                    if (auto wb = item.Thumbnail().try_as<WriteableBitmap>())
+                        tooSmall = (wb.PixelWidth() < sizeBucket);
+                    if (tooSmall) missing.push_back(item);
+                    continue;
+                }
+                if (item.ThumbnailFailed())
+                {
+                    // Make sure the fallback glyph is really shown (never a blank tile)
+                    SyncContainerThumbnailVisual(container, item);
+                    continue;
+                }
+                missing.push_back(item);
+            }
+            // Reverse push so LIFO workers decode the first visible items first
+            for (auto it = missing.rbegin(); it != missing.rend(); ++it)
+                RequestItemThumbnailLazy(*it, sizeBucket, gen);
+        };
+
+        sweep(IconGridView(), iconBucket);
+        sweep(FileListView(), 48);
+        sweep(GalleryFilmstrip(), iconBucket);
     }
 
     void MainWindow::RequestItemThumbnailLazy(winrt::Founder::FileItem const& item, int sizeBucket, uint64_t generation, bool forceReplace)
@@ -1688,6 +2030,9 @@ constexpr UINT kRecycleBinFsChangedMsg = WM_APP + 0x43;
         for (auto& upd : batch)
         {
             if (!upd.item || upd.item.FullPath() != upd.expectedPath) continue;
+            // Dropped from the worker queue: not a decode failure. Leave the item as is;
+            // the visible-tile sweep re-requests it if it is still blank on screen.
+            if (::FounderCore::ThumbnailCache::IsDroppedMarker(upd.decoded)) continue;
             if (upd.decoded)
             {
                 bool shouldApply = upd.forceReplace || !upd.item.Thumbnail();
@@ -1823,7 +2168,7 @@ constexpr UINT kRecycleBinFsChangedMsg = WM_APP + 0x43;
         ColumnViewScroll().Visibility(mode == 2 ? Visibility::Visible : Visibility::Collapsed);
         GalleryViewContainer().Visibility(mode == 3 ? Visibility::Visible : Visibility::Collapsed);
 
-        if (mode == 2)
+        if (mode == 2 && !m_skipMillerRebuildInApplyViewMode)
             RebuildMillerColumns(CurrentTab().currentPath);
         else if (mode == 3 && m_items.Size() > 0)
         {
@@ -1857,13 +2202,37 @@ constexpr UINT kRecycleBinFsChangedMsg = WM_APP + 0x43;
         lv.SelectionMode(ListViewSelectionMode::Single);
         lv.CanDragItems(true);
         lv.DragItemsStarting({ this, &MainWindow::OnItemsDragStarting });
+        lv.DragItemsCompleted({ this, &MainWindow::OnItemsDragCompleted });
         lv.Padding({ 4, 6, 4, 6 });
         if (auto style = Application::Current().Resources().TryLookup(box_value(L"FinderListViewItemStyle")).try_as<Style>())
             lv.ItemContainerStyle(style);
+        lv.GettingFocus([this, lv](UIElement const&, Input::GettingFocusEventArgs const& args)
+        {
+            auto dev = args.InputDevice();
+            if (dev == Input::FocusInputDeviceKind::Mouse ||
+                dev == Input::FocusInputDeviceKind::Touch ||
+                dev == Input::FocusInputDeviceKind::Pen)
+            {
+                m_lastPointerPressTick = GetTickCount64();
+                if (auto sv = FindChildScrollViewer(lv))
+                    ArmClickScrollLock(sv, 450);
+            }
+            else if (dev == Input::FocusInputDeviceKind::Keyboard)
+            {
+                m_lastPointerPressTick = 0;
+                ClearClickScrollLock();
+            }
+        });
         lv.BringIntoViewRequested([this](UIElement const&, BringIntoViewRequestedEventArgs const& args)
         {
-            if (m_lastPointerPressTick != 0 && (GetTickCount64() - m_lastPointerPressTick) < 350)
+            if (IsPointerAutoScrollSuppressed())
                 args.Handled(true);
+        });
+        auto weakThisCol = get_weak();
+        lv.Loaded([weakThisCol, lv](auto&&, auto&&)
+        {
+            if (auto strong = weakThisCol.get())
+                strong->AttachNoPointerAutoScrollHook(lv);
         });
 
         uint64_t gen = m_activeGen->load();
@@ -2959,6 +3328,8 @@ constexpr UINT kRecycleBinFsChangedMsg = WM_APP + 0x43;
 
     void MainWindow::OnLocationsDragOver(IInspectable const&, DragEventArgs const& e)
     {
+        if (::FounderCore::DragFlockOverlay::Instance().IsActive())
+            e.DragUIOverride().IsContentVisible(false);
         // Sidebar internal drags (Favorites / Locations / Tags) cannot drop onto Locations
         if (m_draggingSidebarItem || e.DataView().Properties().HasKey(L"FounderSidebarKey"))
         {
@@ -3166,6 +3537,8 @@ constexpr UINT kRecycleBinFsChangedMsg = WM_APP + 0x43;
 
     void MainWindow::OnTagsDragOver(IInspectable const&, DragEventArgs const& e)
     {
+        if (::FounderCore::DragFlockOverlay::Instance().IsActive())
+            e.DragUIOverride().IsContentVisible(false);
         if (m_draggingSidebarSection == L"Tags" && m_dragSourceTagIndex >= 0)
         {
             e.AcceptedOperation(Windows::ApplicationModel::DataTransfer::DataPackageOperation::Move);
@@ -4378,9 +4751,19 @@ constexpr UINT kRecycleBinFsChangedMsg = WM_APP + 0x43;
         }
 
         auto pos = e.GetCurrentPoint(ViewsHost()).Position();
+        ClearClickScrollLock();
+        m_iconScrollViewer = FindChildScrollViewer(IconGridView());
+        double scrollX = m_iconScrollViewer ? m_iconScrollViewer.HorizontalOffset() : 0.0;
+        double scrollY = m_iconScrollViewer ? m_iconScrollViewer.VerticalOffset() : 0.0;
+
         m_isMarqueeDragging = true;
         m_marqueePointerId = e.Pointer().PointerId();
         m_marqueeStart = pos;
+        m_marqueeCurrentPos = pos;
+        m_marqueeStartContent = {
+            static_cast<float>(pos.X + scrollX),
+            static_cast<float>(pos.Y + scrollY)
+        };
         m_marqueeAdditive = IsCtrlDown() || IsShiftDown();
         m_marqueeBaseSelection.clear();
 
@@ -4414,20 +4797,7 @@ constexpr UINT kRecycleBinFsChangedMsg = WM_APP + 0x43;
         };
         m_marqueeCurrentPos = cur;
 
-        double left = std::min<double>(m_marqueeStart.X, cur.X);
-        double top = std::min<double>(m_marqueeStart.Y, cur.Y);
-        double width = std::abs(static_cast<double>(cur.X - m_marqueeStart.X));
-        double height = std::abs(static_cast<double>(cur.Y - m_marqueeStart.Y));
-
-        Canvas::SetLeft(MarqueeRect(), left);
-        Canvas::SetTop(MarqueeRect(), top);
-        MarqueeRect().Width(width);
-        MarqueeRect().Height(height);
-
-        if (width >= 4.0 || height >= 4.0)
-        {
-            UpdateMarqueeSelection({ static_cast<float>(left), static_cast<float>(top), static_cast<float>(width), static_cast<float>(height) });
-        }
+        UpdateMarqueeVisualAndSelection();
 
         // Start/stop smooth auto-scroll when near top or bottom 36px edge
         if (cur.Y < 36.0 || cur.Y > maxH - 36.0)
@@ -4454,50 +4824,166 @@ constexpr UINT kRecycleBinFsChangedMsg = WM_APP + 0x43;
         if (m_isMarqueeDragging) EndMarqueeSelection();
     }
 
-    void MainWindow::UpdateMarqueeSelection(Windows::Foundation::Rect const& rect)
+    void MainWindow::UpdateMarqueeVisualAndSelection()
     {
-        std::vector<winrt::Founder::FileItem> targetSel;
-        if (m_marqueeAdditive) targetSel = m_marqueeBaseSelection;
+        if (!m_iconScrollViewer)
+            m_iconScrollViewer = FindChildScrollViewer(IconGridView());
+        double scrollX = m_iconScrollViewer ? m_iconScrollViewer.HorizontalOffset() : 0.0;
+        double scrollY = m_iconScrollViewer ? m_iconScrollViewer.VerticalOffset() : 0.0;
+        double maxW = std::max(0.0, ViewsHost().ActualWidth());
+        double maxH = std::max(0.0, ViewsHost().ActualHeight());
 
-        auto containsItem = [&](winrt::Founder::FileItem const& candidate)
+        // Visual marquee box is clamped to viewport, while selection rect stays in full content space!
+        double visStartX = std::clamp(static_cast<double>(m_marqueeStartContent.X) - scrollX, 0.0, maxW);
+        double visStartY = std::clamp(static_cast<double>(m_marqueeStartContent.Y) - scrollY, 0.0, maxH);
+        double visLeft = std::min(visStartX, static_cast<double>(m_marqueeCurrentPos.X));
+        double visTop = std::min(visStartY, static_cast<double>(m_marqueeCurrentPos.Y));
+        double visW = std::abs(static_cast<double>(m_marqueeCurrentPos.X) - visStartX);
+        double visH = std::abs(static_cast<double>(m_marqueeCurrentPos.Y) - visStartY);
+
+        Canvas::SetLeft(MarqueeRect(), visLeft);
+        Canvas::SetTop(MarqueeRect(), visTop);
+        MarqueeRect().Width(visW);
+        MarqueeRect().Height(visH);
+
+        double curContentX = static_cast<double>(m_marqueeCurrentPos.X) + scrollX;
+        double curContentY = static_cast<double>(m_marqueeCurrentPos.Y) + scrollY;
+        double cLeft = std::min(static_cast<double>(m_marqueeStartContent.X), curContentX);
+        double cTop = std::min(static_cast<double>(m_marqueeStartContent.Y), curContentY);
+        double cW = std::abs(curContentX - static_cast<double>(m_marqueeStartContent.X));
+        double cH = std::abs(curContentY - static_cast<double>(m_marqueeStartContent.Y));
+
+        if (cW >= 4.0 || cH >= 4.0)
         {
-            for (auto const& x : targetSel)
-                if (x == candidate) return true;
-            return false;
+            UpdateMarqueeSelection({
+                static_cast<float>(cLeft),
+                static_cast<float>(cTop),
+                static_cast<float>(cW),
+                static_cast<float>(cH)
+            });
+        }
+    }
+
+    void MainWindow::UpdateMarqueeSelection(Windows::Foundation::Rect const& contentRect)
+    {
+        if (!m_items) return;
+        if (!m_iconScrollViewer)
+            m_iconScrollViewer = FindChildScrollViewer(IconGridView());
+        double scrollX = m_iconScrollViewer ? m_iconScrollViewer.HorizontalOffset() : 0.0;
+        double scrollY = m_iconScrollViewer ? m_iconScrollViewer.VerticalOffset() : 0.0;
+
+        std::vector<winrt::Founder::FileItem> targetSel;
+        std::unordered_set<void*> targetSet;
+        auto addTarget = [&](winrt::Founder::FileItem const& fi)
+        {
+            if (!fi) return;
+            void* key = winrt::get_abi(fi);
+            if (targetSet.insert(key).second)
+                targetSel.push_back(fi);
         };
+
+        if (m_marqueeAdditive)
+        {
+            for (auto const& fi : m_marqueeBaseSelection)
+                addTarget(fi);
+        }
+
+        auto wrapGrid = IconGridView().ItemsPanelRoot().try_as<ItemsWrapGrid>();
+        bool hasGridMetrics = false;
+        double originX = 0.0, originY = 0.0;
+        double tileW = 98.0, tileH = 118.0;
+        int cols = 1;
+
+        if (wrapGrid)
+        {
+            tileW = wrapGrid.ItemWidth();
+            tileH = wrapGrid.ItemHeight();
+            if (std::isnan(tileW) || tileW <= 0.0) tileW = 98.0;
+            if (std::isnan(tileH) || tileH <= 0.0) tileH = 118.0;
+
+            double panelW = wrapGrid.ActualWidth();
+            if (panelW <= 0.0)
+            {
+                auto pad = IconGridView().Padding();
+                panelW = std::max(tileW, IconGridView().ActualWidth() - pad.Left - pad.Right);
+            }
+            cols = std::max(1, static_cast<int>(std::floor((panelW + 0.5) / tileW)));
+
+            // Anchor exact content-space origin from a realized container (accounts for padding/DPI)
+            bool anchored = false;
+            int total = static_cast<int>(m_items.Size());
+            int firstVis = std::clamp(wrapGrid.FirstVisibleIndex(), 0, std::max(0, total - 1));
+            int lastVis = std::clamp(wrapGrid.LastVisibleIndex(), firstVis, std::max(0, total - 1));
+            for (int k = firstVis; k <= lastVis; ++k)
+            {
+                if (auto c = IconGridView().ContainerFromIndex(k).try_as<GridViewItem>())
+                {
+                    if (c.ActualWidth() > 0 && c.ActualHeight() > 0)
+                    {
+                        auto tl = c.TransformToVisual(ViewsHost()).TransformPoint({ 0, 0 });
+                        int cCol = k % cols;
+                        int cRow = k / cols;
+                        originX = (tl.X + scrollX) - cCol * tileW;
+                        originY = (tl.Y + scrollY) - cRow * tileH;
+                        anchored = true;
+                        break;
+                    }
+                }
+            }
+            if (!anchored)
+            {
+                auto tl = wrapGrid.TransformToVisual(ViewsHost()).TransformPoint({ 0, 0 });
+                originX = tl.X + scrollX;
+                originY = tl.Y + scrollY;
+            }
+            hasGridMetrics = true;
+        }
+
+        double rectRight = contentRect.X + contentRect.Width;
+        double rectBottom = contentRect.Y + contentRect.Height;
 
         for (uint32_t i = 0; i < m_items.Size(); ++i)
         {
-            auto container = IconGridView().ContainerFromIndex(i).try_as<GridViewItem>();
-            if (!container || container.ActualWidth() <= 0 || container.ActualHeight() <= 0) continue;
-
-            auto transform = container.TransformToVisual(ViewsHost());
-            auto tl = transform.TransformPoint({ 0, 0 });
-            double rLeft = tl.X;
-            double rTop = tl.Y;
-            double rRight = tl.X + container.ActualWidth();
-            double rBottom = tl.Y + container.ActualHeight();
-
-            bool intersects = !(rRight < rect.X || rLeft > rect.X + rect.Width || rBottom < rect.Y || rTop > rect.Y + rect.Height);
-            if (intersects)
+            double rLeft = 0.0, rTop = 0.0, rRight = 0.0, rBottom = 0.0;
+            if (hasGridMetrics)
             {
-                auto fi = m_items.GetAt(i);
-                if (!containsItem(fi)) targetSel.push_back(fi);
+                int col = static_cast<int>(i) % cols;
+                int row = static_cast<int>(i) / cols;
+                rLeft = originX + col * tileW;
+                rTop = originY + row * tileH;
+                rRight = rLeft + tileW;
+                rBottom = rTop + tileH;
             }
+            else
+            {
+                auto container = IconGridView().ContainerFromIndex(i).try_as<GridViewItem>();
+                if (!container || container.ActualWidth() <= 0 || container.ActualHeight() <= 0) continue;
+                auto tl = container.TransformToVisual(ViewsHost()).TransformPoint({ 0, 0 });
+                rLeft = tl.X + scrollX;
+                rTop = tl.Y + scrollY;
+                rRight = rLeft + container.ActualWidth();
+                rBottom = rTop + container.ActualHeight();
+            }
+
+            bool intersects = !(rRight < contentRect.X || rLeft > rectRight || rBottom < contentRect.Y || rTop > rectBottom);
+            if (intersects)
+                addTarget(m_items.GetAt(i));
         }
 
-        // Sync IconGridView().SelectedItems() minimally
+        // Sync IconGridView().SelectedItems() minimally (O(N) via hash set)
         auto sel = IconGridView().SelectedItems();
+        std::unordered_set<void*> currentSet;
         for (int i = static_cast<int>(sel.Size()) - 1; i >= 0; --i)
         {
             auto fi = sel.GetAt(static_cast<uint32_t>(i)).try_as<winrt::Founder::FileItem>();
-            if (!fi || !containsItem(fi))
+            if (!fi || targetSet.find(winrt::get_abi(fi)) == targetSet.end())
                 sel.RemoveAt(static_cast<uint32_t>(i));
+            else
+                currentSet.insert(winrt::get_abi(fi));
         }
         for (auto const& fi : targetSel)
         {
-            uint32_t idx = 0;
-            if (!sel.IndexOf(fi, idx))
+            if (currentSet.find(winrt::get_abi(fi)) == currentSet.end())
                 sel.Append(fi);
         }
     }
@@ -5210,6 +5696,8 @@ constexpr UINT kRecycleBinFsChangedMsg = WM_APP + 0x43;
         MoreUndoItem().IsEnabled(um.CanUndo());
         MoreRedoItem().Text(um.RedoMenuLabel());
         MoreRedoItem().IsEnabled(um.CanRedo());
+        bool hasFolderPrefs = !m_tabs.empty() && ::FounderCore::SettingsStore::Instance().HasFolderViewPrefs(CurrentTab().currentPath);
+        MoreResetFolderDefaultsItem().IsEnabled(hasFolderPrefs);
     }
 
     void MainWindow::OnUndoClick(IInspectable const&, RoutedEventArgs const&)
@@ -5252,12 +5740,8 @@ constexpr UINT kRecycleBinFsChangedMsg = WM_APP + 0x43;
             {
                 int mode = std::clamp(std::stoi(tag->c_str()), 0, 3);
                 ApplyViewMode(mode);
-                auto& s = ::FounderCore::SettingsStore::Instance().Get();
-                if (s.lastViewMode != mode)
-                {
-                    s.lastViewMode = mode;
-                    ::FounderCore::SettingsStore::Instance().Save();
-                }
+                // Per-folder memory: remember for this folder only; the global default stays unchanged.
+                RememberCurrentFolderViewMode();
             }
         }
     }
@@ -5265,16 +5749,6 @@ constexpr UINT kRecycleBinFsChangedMsg = WM_APP + 0x43;
     void MainWindow::SyncSortMenuCheckmarks()
     {
         if (m_sortColumn < 0) m_sortColumn = 0;
-        {
-            auto& store = ::FounderCore::SettingsStore::Instance();
-            auto& st = store.Get();
-            if (st.lastSortColumn != m_sortColumn || st.lastSortAsc != m_sortAsc)
-            {
-                st.lastSortColumn = m_sortColumn;
-                st.lastSortAsc = m_sortAsc;
-                store.Save();
-            }
-        }
         int col = m_sortColumn;
         SortNameItem().IsChecked(col == 0);
         SortDateModifiedItem().IsChecked(col == 1);
@@ -5327,6 +5801,7 @@ constexpr UINT kRecycleBinFsChangedMsg = WM_APP + 0x43;
             {
                 m_sortColumn = col;
                 SyncSortMenuCheckmarks();
+                RememberCurrentFolderSort();
                 RefreshCurrentDirectory();
             });
             sub.Items().Append(ti);
@@ -5336,13 +5811,13 @@ constexpr UINT kRecycleBinFsChangedMsg = WM_APP + 0x43;
         ToggleMenuFlyoutItem asc;
         asc.Text(::FounderCore::I18n::HTr(L"升序", L"Ascending"));
         asc.IsChecked(m_sortAsc);
-        asc.Click([this](auto&&, auto&&) { m_sortAsc = true; SyncSortMenuCheckmarks(); RefreshCurrentDirectory(); });
+        asc.Click([this](auto&&, auto&&) { m_sortAsc = true; SyncSortMenuCheckmarks(); RememberCurrentFolderSort(); RefreshCurrentDirectory(); });
         sub.Items().Append(asc);
 
         ToggleMenuFlyoutItem desc;
         desc.Text(::FounderCore::I18n::HTr(L"降序", L"Descending"));
         desc.IsChecked(!m_sortAsc);
-        desc.Click([this](auto&&, auto&&) { m_sortAsc = false; SyncSortMenuCheckmarks(); RefreshCurrentDirectory(); });
+        desc.Click([this](auto&&, auto&&) { m_sortAsc = false; SyncSortMenuCheckmarks(); RememberCurrentFolderSort(); RefreshCurrentDirectory(); });
         sub.Items().Append(desc);
     }
 
@@ -5354,20 +5829,76 @@ constexpr UINT kRecycleBinFsChangedMsg = WM_APP + 0x43;
             {
                 m_sortColumn = std::max(0, std::stoi(tag->c_str()));
                 SyncSortMenuCheckmarks();
+                RememberCurrentFolderSort();
                 RefreshCurrentDirectory();
             }
         }
     }
 
-    void MainWindow::OnSortAscClick(IInspectable const&, RoutedEventArgs const&) { m_sortAsc = true; SyncSortMenuCheckmarks(); RefreshCurrentDirectory(); }
-    void MainWindow::OnSortDescClick(IInspectable const&, RoutedEventArgs const&) { m_sortAsc = false; SyncSortMenuCheckmarks(); RefreshCurrentDirectory(); }
-    void MainWindow::OnSortByNameClick(IInspectable const&, RoutedEventArgs const&) { if (m_sortColumn == 0) m_sortAsc = !m_sortAsc; else m_sortColumn = 0; SyncSortMenuCheckmarks(); RefreshCurrentDirectory(); }
-    void MainWindow::OnSortByDateClick(IInspectable const&, RoutedEventArgs const&) { if (m_sortColumn == 1) m_sortAsc = !m_sortAsc; else m_sortColumn = 1; SyncSortMenuCheckmarks(); RefreshCurrentDirectory(); }
-    void MainWindow::OnSortByCreatedClick(IInspectable const&, RoutedEventArgs const&) { if (m_sortColumn == 7) m_sortAsc = !m_sortAsc; else m_sortColumn = 7; SyncSortMenuCheckmarks(); RefreshCurrentDirectory(); }
-    void MainWindow::OnSortBySizeClick(IInspectable const&, RoutedEventArgs const&) { if (m_sortColumn == 2) m_sortAsc = !m_sortAsc; else m_sortColumn = 2; SyncSortMenuCheckmarks(); RefreshCurrentDirectory(); }
-    void MainWindow::OnSortByKindClick(IInspectable const&, RoutedEventArgs const&) { if (m_sortColumn == 3) m_sortAsc = !m_sortAsc; else m_sortColumn = 3; SyncSortMenuCheckmarks(); RefreshCurrentDirectory(); }
-    void MainWindow::OnSortByTagsClick(IInspectable const&, RoutedEventArgs const&) { if (m_sortColumn == 8) m_sortAsc = !m_sortAsc; else m_sortColumn = 8; SyncSortMenuCheckmarks(); RefreshCurrentDirectory(); }
-    void MainWindow::OnToggleSortDirectionClick(IInspectable const&, RoutedEventArgs const&) { m_sortAsc = !m_sortAsc; SyncSortMenuCheckmarks(); RefreshCurrentDirectory(); }
+    void MainWindow::OnSortAscClick(IInspectable const&, RoutedEventArgs const&) { m_sortAsc = true; SyncSortMenuCheckmarks(); RememberCurrentFolderSort(); RefreshCurrentDirectory(); }
+    void MainWindow::OnSortDescClick(IInspectable const&, RoutedEventArgs const&) { m_sortAsc = false; SyncSortMenuCheckmarks(); RememberCurrentFolderSort(); RefreshCurrentDirectory(); }
+    void MainWindow::OnSortByNameClick(IInspectable const&, RoutedEventArgs const&) { if (m_sortColumn == 0) m_sortAsc = !m_sortAsc; else m_sortColumn = 0; SyncSortMenuCheckmarks(); RememberCurrentFolderSort(); RefreshCurrentDirectory(); }
+    void MainWindow::OnSortByDateClick(IInspectable const&, RoutedEventArgs const&) { if (m_sortColumn == 1) m_sortAsc = !m_sortAsc; else m_sortColumn = 1; SyncSortMenuCheckmarks(); RememberCurrentFolderSort(); RefreshCurrentDirectory(); }
+    void MainWindow::OnSortByCreatedClick(IInspectable const&, RoutedEventArgs const&) { if (m_sortColumn == 7) m_sortAsc = !m_sortAsc; else m_sortColumn = 7; SyncSortMenuCheckmarks(); RememberCurrentFolderSort(); RefreshCurrentDirectory(); }
+    void MainWindow::OnSortBySizeClick(IInspectable const&, RoutedEventArgs const&) { if (m_sortColumn == 2) m_sortAsc = !m_sortAsc; else m_sortColumn = 2; SyncSortMenuCheckmarks(); RememberCurrentFolderSort(); RefreshCurrentDirectory(); }
+    void MainWindow::OnSortByKindClick(IInspectable const&, RoutedEventArgs const&) { if (m_sortColumn == 3) m_sortAsc = !m_sortAsc; else m_sortColumn = 3; SyncSortMenuCheckmarks(); RememberCurrentFolderSort(); RefreshCurrentDirectory(); }
+    void MainWindow::OnSortByTagsClick(IInspectable const&, RoutedEventArgs const&) { if (m_sortColumn == 8) m_sortAsc = !m_sortAsc; else m_sortColumn = 8; SyncSortMenuCheckmarks(); RememberCurrentFolderSort(); RefreshCurrentDirectory(); }
+    void MainWindow::OnToggleSortDirectionClick(IInspectable const&, RoutedEventArgs const&) { m_sortAsc = !m_sortAsc; SyncSortMenuCheckmarks(); RememberCurrentFolderSort(); RefreshCurrentDirectory(); }
+
+
+    // ---- macOS Finder-style per-folder view & sort memory ----
+    void MainWindow::RememberCurrentFolderViewMode()
+    {
+        if (m_isApplyingFolderPrefs || m_tabs.empty()) return;
+        auto const& path = CurrentTab().currentPath;
+        if (path.empty()) return;
+        ::FounderCore::SettingsStore::Instance().RememberFolderViewMode(path, CurrentTab().viewMode);
+    }
+
+    void MainWindow::RememberCurrentFolderSort()
+    {
+        if (m_isApplyingFolderPrefs || m_tabs.empty()) return;
+        auto const& path = CurrentTab().currentPath;
+        if (path.empty()) return;
+        ::FounderCore::SettingsStore::Instance().RememberFolderSort(path, std::max(0, m_sortColumn), m_sortAsc);
+    }
+
+    void MainWindow::ApplyResolvedViewModeForPopulatedFolder()
+    {
+        if (!m_hasPendingFolderViewApply) return;
+        m_hasPendingFolderViewApply = false;
+        int mode = std::clamp(m_pendingFolderViewMode, 0, 3);
+        m_isApplyingFolderPrefs = true;
+        // Column view is rebuilt by PopulateItems right after this, so skip the eager rebuild here.
+        bool wasSkipping = m_skipMillerRebuildInApplyViewMode;
+        m_skipMillerRebuildInApplyViewMode = true;
+        ApplyViewMode(mode);
+        m_skipMillerRebuildInApplyViewMode = wasSkipping;
+        m_isApplyingFolderPrefs = false;
+    }
+
+    void MainWindow::OnUseViewSortAsDefaultsClick(IInspectable const&, RoutedEventArgs const&)
+    {
+        if (m_tabs.empty()) return;
+        ::FounderCore::SettingsStore::Instance().SetGlobalViewSortDefaults(
+            std::clamp(CurrentTab().viewMode, 0, 3), std::max(0, m_sortColumn), m_sortAsc);
+    }
+
+    void MainWindow::OnResetFolderViewSortClick(IInspectable const&, RoutedEventArgs const&)
+    {
+        if (m_tabs.empty()) return;
+        auto& store = ::FounderCore::SettingsStore::Instance();
+        auto const path = CurrentTab().currentPath;
+        store.ClearFolderViewPrefs(path);
+        auto eff = store.ResolveFolderView(path);
+        m_isApplyingFolderPrefs = true;
+        ApplyViewMode(eff.viewMode);
+        m_sortColumn = eff.sortColumn;
+        m_sortAsc = eff.sortAscending;
+        SyncSortMenuCheckmarks();
+        m_isApplyingFolderPrefs = false;
+        RefreshCurrentDirectory(L"", true);
+    }
 
     void MainWindow::OnCopyPathClick(IInspectable const&, RoutedEventArgs const&)
     {
@@ -5496,38 +6027,161 @@ constexpr UINT kRecycleBinFsChangedMsg = WM_APP + 0x43;
     }
 
     
-    void MainWindow::OnSearchTextChanged(AutoSuggestBox const& sender, AutoSuggestBoxTextChangedEventArgs const&)
+    void MainWindow::CancelActiveSearch()
     {
-        std::wstring q = sender.Text().c_str();
-        if (q.empty())
+        if (m_searchDebounceTimer)
+            m_searchDebounceTimer.Stop();
+        if (m_searchCancelToken)
+            m_searchCancelToken->store(true);
+    }
+
+    void MainWindow::RunSearchAsync(std::wstring const& query, bool forceFullReload)
+    {
+        if (query.empty())
         {
-            m_cancelSearch.store(true);
+            CancelActiveSearch();
             RefreshCurrentDirectory(L"", true);
             return;
         }
-        m_cancelSearch.store(true);
-        m_cancelSearch.store(false);
+
+        if (m_searchCancelToken)
+            m_searchCancelToken->store(true);
+        auto cancelToken = std::make_shared<std::atomic<bool>>(false);
+        m_searchCancelToken = cancelToken;
+
         auto const& s = ::FounderCore::SettingsStore::Instance().Get();
         std::wstring root = (s.searchScope == 0)
             ? ::FounderCore::FileSystemService::GetKnownFolder(FOLDERID_Profile)
             : CurrentTab().currentPath;
-        bool showExt = s.showFileExtensions;
+        bool showHidden = s.showHiddenFiles;
+        bool showDotFiles = s.showDotFiles;
+        bool keepFoldersOnTop = s.keepFoldersOnTop;
+        int sortCol = m_sortColumn;
+        bool sortAsc = m_sortAsc;
         uint64_t gen = ++(*m_activeGen);
+        auto activeGen = m_activeGen;
         auto dq = DispatcherQueue();
         auto weakThis = get_weak();
 
-        std::thread([weakThis, dq, root, q, showExt, gen]()
+        std::wstring searchKey = L"SEARCH:" + CurrentTab().currentPath + L"|" + query;
+        // If we are switching from a previous search query to a new one, immediately prune
+        // non-matching stale items so old results (e.g. from typing "f") never linger while
+        // the refined query (e.g. "founder") is scanning.
+        if (m_populatedPath.rfind(L"SEARCH:", 0) == 0 && m_populatedPath != searchKey && m_items)
         {
-            std::atomic<bool> localCancel{ false };
-            auto results = ::FounderCore::FileSystemService::SearchDirectory(root, q, true, localCancel, 250);
-            auto shared = std::make_shared<std::vector<::FounderCore::FileEntry>>(std::move(results));
-            dq.TryEnqueue([weakThis, gen, shared]()
+            std::wstring qLower = query;
+            std::transform(qLower.begin(), qLower.end(), qLower.begin(), [](wchar_t c) { return static_cast<wchar_t>(towlower(c)); });
+            for (int i = static_cast<int>(m_items.Size()) - 1; i >= 0; --i)
             {
-                auto strong = weakThis.get();
-                if (!strong || strong->m_activeGen->load() != gen) return;
-                strong->PopulateItems(L"SEARCH:" + strong->CurrentTab().currentPath, std::move(*shared), L"", true);
+                std::wstring n = m_items.GetAt(static_cast<uint32_t>(i)).Name().c_str();
+                std::transform(n.begin(), n.end(), n.begin(), [](wchar_t c) { return static_cast<wchar_t>(towlower(c)); });
+                if (n.find(qLower) == std::wstring::npos)
+                    m_items.RemoveAt(static_cast<uint32_t>(i));
+            }
+            m_populatedPath = searchKey;
+        }
+
+        auto sortResults = [keepFoldersOnTop, sortCol, sortAsc](std::vector<::FounderCore::FileEntry>& list)
+        {
+            auto const& sortStore = ::FounderCore::SettingsStore::Instance();
+            std::sort(list.begin(), list.end(), [keepFoldersOnTop, sortCol, sortAsc, &sortStore](auto const& a, auto const& b)
+            {
+                bool foldersFirst = (sortCol == 0) && keepFoldersOnTop;
+                if (foldersFirst && a.isDirectory != b.isDirectory)
+                    return a.isDirectory > b.isDirectory;
+                int cmp = 0;
+                switch (sortCol)
+                {
+                case 1: cmp = (a.modifiedTicks < b.modifiedTicks) ? -1 : (a.modifiedTicks > b.modifiedTicks ? 1 : 0); break;
+                case 2: cmp = (a.sizeBytes < b.sizeBytes) ? -1 : (a.sizeBytes > b.sizeBytes ? 1 : 0); break;
+                case 3: cmp = _wcsicmp(a.kind.c_str(), b.kind.c_str()); break;
+                case 4: cmp = _wcsicmp(a.extension.c_str(), b.extension.c_str()); break;
+                case 5: cmp = (a.accessedTicks < b.accessedTicks) ? -1 : (a.accessedTicks > b.accessedTicks ? 1 : 0); break;
+                case 6:
+                case 7: cmp = (a.createdTicks < b.createdTicks) ? -1 : (a.createdTicks > b.createdTicks ? 1 : 0); break;
+                case 8:
+                {
+                    auto ta = sortStore.GetTagForPath(a.fullPath);
+                    auto tb = sortStore.GetTagForPath(b.fullPath);
+                    cmp = _wcsicmp(ta.c_str(), tb.c_str());
+                    break;
+                }
+                default: cmp = StrCmpLogicalW(a.name.c_str(), b.name.c_str()); break;
+                }
+                if (cmp == 0) cmp = StrCmpLogicalW(a.name.c_str(), b.name.c_str());
+                return sortAsc ? (cmp < 0) : (cmp > 0);
             });
+        };
+
+        std::thread([weakThis, dq, activeGen, cancelToken, root, query, searchKey, showHidden, showDotFiles, sortResults, gen, forceFullReload]()
+        {
+            auto pushBatch = [&](std::vector<::FounderCore::FileEntry> batch, bool fullReload)
+            {
+                if (cancelToken->load() || activeGen->load() != gen) return;
+                sortResults(batch);
+                if (cancelToken->load() || activeGen->load() != gen) return;
+                auto shared = std::make_shared<std::vector<::FounderCore::FileEntry>>(std::move(batch));
+                dq.TryEnqueue([weakThis, activeGen, cancelToken, gen, query, searchKey, shared, fullReload]()
+                {
+                    auto strong = weakThis.get();
+                    if (!strong || strong->m_isClosing || cancelToken->load() || activeGen->load() != gen) return;
+                    if (strong->CurrentTab().searchQuery != query) return;
+                    strong->PopulateItems(searchKey, std::move(*shared), L"", fullReload);
+                });
+            };
+
+            bool streamed = false;
+            auto results = ::FounderCore::FileSystemService::SearchDirectory(
+                root,
+                query,
+                true,
+                *cancelToken,
+                250,
+                showHidden,
+                showDotFiles,
+                [&](std::vector<::FounderCore::FileEntry> partial)
+                {
+                    bool firstBatch = !streamed;
+                    streamed = true;
+                    // First batch replaces folder items if needed; subsequent streaming batches diff in-place
+                    // so scroll position and thumbnails never jump!
+                    pushBatch(std::move(partial), firstBatch ? forceFullReload : false);
+                });
+
+            if (cancelToken->load() || activeGen->load() != gen) return;
+            pushBatch(std::move(results), streamed ? false : forceFullReload);
         }).detach();
+    }
+
+    void MainWindow::OnSearchTextChanged(AutoSuggestBox const& sender, AutoSuggestBoxTextChangedEventArgs const&)
+    {
+        if (m_suppressSearchTextChanged) return;
+        std::wstring q = sender.Text().c_str();
+        CurrentTab().searchQuery = q;
+        if (q.empty())
+        {
+            CancelActiveSearch();
+            RefreshCurrentDirectory(L"", true);
+            return;
+        }
+
+        if (!m_searchDebounceTimer)
+        {
+            m_searchDebounceTimer = DispatcherTimer();
+            m_searchDebounceTimer.Interval(std::chrono::milliseconds(180));
+            auto weakThis = get_weak();
+            m_searchDebounceTimer.Tick([weakThis](auto&&, auto&&)
+            {
+                if (auto strong = weakThis.get())
+                {
+                    strong->m_searchDebounceTimer.Stop();
+                    if (!strong->m_isClosing && !strong->CurrentTab().searchQuery.empty())
+                        strong->RunSearchAsync(strong->CurrentTab().searchQuery, true);
+                }
+            });
+        }
+        m_searchDebounceTimer.Stop();
+        m_searchDebounceTimer.Start();
     }
 
     void MainWindow::OnItemDoubleTapped(IInspectable const&, DoubleTappedRoutedEventArgs const&)
@@ -5606,32 +6260,71 @@ constexpr UINT kRecycleBinFsChangedMsg = WM_APP + 0x43;
         ShowCanvasContextMenu(fe, e.GetPosition(fe));
     }
 
-    void MainWindow::OnItemsDragStarting(IInspectable const&, DragItemsStartingEventArgs const& e)
+    void MainWindow::OnItemsDragStarting(IInspectable const& sender, DragItemsStartingEventArgs const& e)
     {
-        std::vector<std::wstring> paths;
-        std::wstring joined;
+        auto extractFileItem = [](IInspectable const& obj) -> winrt::Founder::FileItem
+        {
+            if (auto direct = obj.try_as<winrt::Founder::FileItem>())
+                return direct;
+            if (auto lvi = obj.try_as<ListViewItem>())
+                return lvi.Tag().try_as<winrt::Founder::FileItem>();
+            return nullptr;
+        };
+
+        std::vector<winrt::Founder::FileItem> sourceItems;
         for (auto const& obj : e.Items())
         {
-            winrt::Founder::FileItem it{ nullptr };
-            if (auto direct = obj.try_as<winrt::Founder::FileItem>())
-                it = direct;
-            else if (auto lvi = obj.try_as<ListViewItem>())
-                it = lvi.Tag().try_as<winrt::Founder::FileItem>();
+            if (auto it = extractFileItem(obj))
+                sourceItems.push_back(it);
+        }
 
-            if (it)
+        // Ensure ALL selected items (including scrolled-out / virtualized ones!) are dragged
+        // whenever the drag originates from the current selection.
+        auto lvb = sender.try_as<ListViewBase>();
+        if (lvb && lvb.SelectedItems().Size() > 1)
+        {
+            bool draggedIsSelected = false;
+            for (auto const& src : sourceItems)
             {
-                std::wstring p = it.FullPath().c_str();
-                if (!p.empty() &&
-                    p != L"THIS_PC" && p != L"RECENTS" && p != L"APPS" &&
-                    p.rfind(L"founder://", 0) != 0 &&
-                    p.rfind(L"TAG:", 0) != 0 &&
-                    !::FounderCore::ZipService::IsZipVirtualPath(p) &&
-                    GetFileAttributesW(p.c_str()) != INVALID_FILE_ATTRIBUTES)
+                uint32_t idx = 0;
+                if (lvb.SelectedItems().IndexOf(src, idx))
                 {
-                    paths.push_back(p);
-                    if (!joined.empty()) joined += L"\n";
-                    joined += p;
+                    draggedIsSelected = true;
+                    break;
                 }
+            }
+            if (draggedIsSelected)
+            {
+                sourceItems.clear();
+                std::unordered_set<void*> seen;
+                for (auto const& obj : lvb.SelectedItems())
+                {
+                    if (auto it = extractFileItem(obj))
+                    {
+                        if (seen.insert(winrt::get_abi(it)).second)
+                            sourceItems.push_back(it);
+                    }
+                }
+            }
+        }
+
+        std::vector<std::wstring> paths;
+        std::vector<winrt::Founder::FileItem> validItems;
+        std::wstring joined;
+        for (auto const& it : sourceItems)
+        {
+            std::wstring p = it.FullPath().c_str();
+            if (!p.empty() &&
+                p != L"THIS_PC" && p != L"RECENTS" && p != L"APPS" &&
+                p.rfind(L"founder://", 0) != 0 &&
+                p.rfind(L"TAG:", 0) != 0 &&
+                !::FounderCore::ZipService::IsZipVirtualPath(p) &&
+                GetFileAttributesW(p.c_str()) != INVALID_FILE_ATTRIBUTES)
+            {
+                paths.push_back(p);
+                validItems.push_back(it);
+                if (!joined.empty()) joined += L"\n";
+                joined += p;
             }
         }
         if (paths.empty())
@@ -5653,6 +6346,96 @@ constexpr UINT kRecycleBinFsChangedMsg = WM_APP + 0x43;
             {
                 ProvideStorageItemsAsync(paths, req);
             });
+
+        // Launch macOS Finder-style flocking drag visual overlay!
+        POINT cursorScreen{};
+        GetCursorPos(&cursorScreen);
+        POINT clientOrigin{ 0, 0 };
+        if (HWND hwnd = GetHwnd())
+            ClientToScreen(hwnd, &clientOrigin);
+
+        double dpiScale = RootGrid().XamlRoot() ? RootGrid().XamlRoot().RasterizationScale() : 1.0;
+        bool isListMode = (sender == FileListView()) || (!m_tabs.empty() && CurrentTab().viewMode == 2);
+        bool isDarkTheme = (RootGrid().ActualTheme() == ElementTheme::Dark);
+        int thumbBucket = isListMode
+            ? 48
+            : std::clamp(static_cast<int>(std::round(160.0 * dpiScale)), 160, 256);
+
+        std::vector<::FounderCore::DragFlockItem> flockItems;
+        auto lookupThumb = [&](winrt::Founder::FileItem const& fi) -> std::shared_ptr<::FounderCore::DecodedThumbnail>
+        {
+            std::wstring p = fi.FullPath().c_str();
+            auto t = ::FounderCore::ThumbnailCache::Instance().TryGetCached(p, thumbBucket, fi.ModifiedTicks(), fi.TagTintArgb());
+            if (!t)
+            {
+                std::wstring ext = std::filesystem::path(p).extension().wstring();
+                t = ::FounderCore::ThumbnailCache::Instance().TryGetCachedExtIcon(ext, fi.IsDirectory(), thumbBucket, fi.TagTintArgb());
+            }
+            return t;
+        };
+
+        // First collect realized containers at their exact screen positions relative to cursor
+        for (auto const& fi : validItems)
+        {
+            if (!lvb) break;
+            auto container = lvb.ContainerFromItem(fi).try_as<FrameworkElement>();
+            if (!container || container.ActualWidth() <= 0 || container.ActualHeight() <= 0) continue;
+
+            try
+            {
+                auto tl = container.TransformToVisual(RootGrid()).TransformPoint({ 0, 0 });
+                double screenX = static_cast<double>(clientOrigin.x) + tl.X * dpiScale;
+                double screenY = static_cast<double>(clientOrigin.y) + tl.Y * dpiScale;
+                double itemW = container.ActualWidth() * dpiScale;
+                double itemH = container.ActualHeight() * dpiScale;
+                if (isListMode)
+                    itemW = std::min(itemW, 320.0 * dpiScale);
+
+                ::FounderCore::DragFlockItem df;
+                df.displayName = fi.DisplayName().c_str();
+                df.isDirectory = fi.IsDirectory();
+                df.startOffsetX = static_cast<float>(screenX - cursorScreen.x);
+                df.startOffsetY = static_cast<float>(screenY - cursorScreen.y);
+                df.width = static_cast<float>(itemW);
+                df.height = static_cast<float>(itemH);
+                df.thumbnail = lookupThumb(fi);
+                flockItems.push_back(std::move(df));
+                if (flockItems.size() >= 14) break;
+            }
+            catch (...) {}
+        }
+
+        // Fallback if no realized container was captured (e.g. Miller column ListViewItem wrapper)
+        if (flockItems.empty())
+        {
+            for (size_t i = 0; i < std::min<size_t>(validItems.size(), 6); ++i)
+            {
+                auto const& fi = validItems[i];
+                ::FounderCore::DragFlockItem df;
+                df.displayName = fi.DisplayName().c_str();
+                df.isDirectory = fi.IsDirectory();
+                df.width = static_cast<float>((isListMode ? 220.0 : 88.0) * dpiScale);
+                df.height = static_cast<float>((isListMode ? 30.0 : 96.0) * dpiScale);
+                df.startOffsetX = -df.width * 0.5f;
+                df.startOffsetY = -df.height * 0.5f + static_cast<float>(i) * (isListMode ? 30.0f : 6.0f) * static_cast<float>(dpiScale);
+                df.thumbnail = lookupThumb(fi);
+                flockItems.push_back(std::move(df));
+            }
+        }
+
+        ::FounderCore::DragFlockOverlay::Instance().Start(
+            GetHwnd(),
+            cursorScreen,
+            std::move(flockItems),
+            static_cast<int>(paths.size()),
+            isListMode,
+            isDarkTheme,
+            static_cast<float>(dpiScale));
+    }
+
+    void MainWindow::OnItemsDragCompleted(ListViewBase const&, DragItemsCompletedEventArgs const&)
+    {
+        ::FounderCore::DragFlockOverlay::Instance().Stop();
     }
 
     bool MainWindow::IsSameFolderDrag(std::vector<std::wstring> const& srcPaths, std::wstring const& destFolder) const
@@ -5682,6 +6465,8 @@ constexpr UINT kRecycleBinFsChangedMsg = WM_APP + 0x43;
 
     void MainWindow::OnItemDragOver(IInspectable const& sender, DragEventArgs const& e)
     {
+        if (::FounderCore::DragFlockOverlay::Instance().IsActive())
+            e.DragUIOverride().IsContentVisible(false);
         auto fe = sender.try_as<FrameworkElement>();
         if (!fe) return;
         auto fi = fe.DataContext().try_as<winrt::Founder::FileItem>();
@@ -5752,6 +6537,7 @@ constexpr UINT kRecycleBinFsChangedMsg = WM_APP + 0x43;
 
     winrt::fire_and_forget MainWindow::OnItemDrop(IInspectable const& sender, DragEventArgs const& e)
     {
+        ::FounderCore::DragFlockOverlay::Instance().Stop();
         auto lifetime = get_strong();
         auto fe = sender.try_as<FrameworkElement>();
         if (!fe) co_return;
@@ -5824,6 +6610,8 @@ constexpr UINT kRecycleBinFsChangedMsg = WM_APP + 0x43;
 
     void MainWindow::OnCanvasDragOver(IInspectable const&, DragEventArgs const& e)
     {
+        if (::FounderCore::DragFlockOverlay::Instance().IsActive())
+            e.DragUIOverride().IsContentVisible(false);
         if (m_draggingSidebarItem || e.DataView().Properties().HasKey(L"FounderSidebarKey"))
         {
             e.AcceptedOperation(Windows::ApplicationModel::DataTransfer::DataPackageOperation::None);
@@ -5897,6 +6685,7 @@ constexpr UINT kRecycleBinFsChangedMsg = WM_APP + 0x43;
 
     winrt::fire_and_forget MainWindow::OnCanvasDrop(IInspectable const&, DragEventArgs const& e)
     {
+        ::FounderCore::DragFlockOverlay::Instance().Stop();
         auto lifetime = get_strong();
         if (e.Handled() || m_draggingSidebarItem || e.DataView().Properties().HasKey(L"FounderSidebarKey"))
         {
@@ -5984,6 +6773,8 @@ constexpr UINT kRecycleBinFsChangedMsg = WM_APP + 0x43;
 
     void MainWindow::OnSidebarDragOver(IInspectable const&, DragEventArgs const& e)
     {
+        if (::FounderCore::DragFlockOverlay::Instance().IsActive())
+            e.DragUIOverride().IsContentVisible(false);
         int count = static_cast<int>(m_favoriteItems.Size());
         auto pt = e.GetPosition(FavoritesListView());
         float rowH = MeasureFavoritesRowHeight();
@@ -6251,6 +7042,9 @@ constexpr UINT kRecycleBinFsChangedMsg = WM_APP + 0x43;
     // PreviewKeyDown (tunneling) ensures Space NEVER gets swallowed by GridView/ListView!
     void MainWindow::OnRootPreviewKeyDown(IInspectable const&, KeyRoutedEventArgs const& e)
     {
+        // Keyboard navigation should be allowed to bring focused items into view.
+        m_lastPointerPressTick = 0;
+        ClearClickScrollLock();
         if (IsTextInputFocused(RootGrid().XamlRoot()))
             return;
 
@@ -6365,10 +7159,10 @@ constexpr UINT kRecycleBinFsChangedMsg = WM_APP + 0x43;
         else if (key == VirtualKey::F) { e.Handled(true); OnSearchToggleClick(nullptr, nullptr); }
         else if (static_cast<int>(key) == 188) { e.Handled(true); OnOpenSettingsClick(nullptr, nullptr); }
         else if (shift && static_cast<int>(key) == 190) { e.Handled(true); OnToggleDotFilesClick(nullptr, nullptr); }
-        else if (key == VirtualKey::Number1) { e.Handled(true); ApplyViewMode(0); }
-        else if (key == VirtualKey::Number2) { e.Handled(true); ApplyViewMode(1); }
-        else if (key == VirtualKey::Number3) { e.Handled(true); ApplyViewMode(2); }
-        else if (key == VirtualKey::Number4) { e.Handled(true); ApplyViewMode(3); }
+        else if (key == VirtualKey::Number1) { e.Handled(true); ApplyViewMode(0); RememberCurrentFolderViewMode(); }
+        else if (key == VirtualKey::Number2) { e.Handled(true); ApplyViewMode(1); RememberCurrentFolderViewMode(); }
+        else if (key == VirtualKey::Number3) { e.Handled(true); ApplyViewMode(2); RememberCurrentFolderViewMode(); }
+        else if (key == VirtualKey::Number4) { e.Handled(true); ApplyViewMode(3); RememberCurrentFolderViewMode(); }
         else if (key == VirtualKey::C) { if (!hasSelection) return; e.Handled(true); ::FounderCore::FileSystemService::CopyPathsToClipboard(GetSelectedPaths(), false); }
         else if (key == VirtualKey::X) { if (!hasSelection) return; e.Handled(true); ::FounderCore::FileSystemService::CopyPathsToClipboard(GetSelectedPaths(), true); }
         else if (key == VirtualKey::V)
@@ -6503,17 +7297,7 @@ constexpr UINT kRecycleBinFsChangedMsg = WM_APP + 0x43;
         if (std::abs(actualDelta) < 0.5) return;
 
         m_iconScrollViewer.ChangeView(nullptr, nextOffset, nullptr, true);
-        m_marqueeStart.Y = static_cast<float>(std::clamp<double>(m_marqueeStart.Y - actualDelta, 0.0, maxH));
-
-        double left = std::min<double>(m_marqueeStart.X, m_marqueeCurrentPos.X);
-        double top = std::min<double>(m_marqueeStart.Y, m_marqueeCurrentPos.Y);
-        double width = std::abs(static_cast<double>(m_marqueeCurrentPos.X - m_marqueeStart.X));
-        double height = std::abs(static_cast<double>(m_marqueeCurrentPos.Y - m_marqueeStart.Y));
-        Canvas::SetLeft(MarqueeRect(), left);
-        Canvas::SetTop(MarqueeRect(), top);
-        MarqueeRect().Width(width);
-        MarqueeRect().Height(height);
-        UpdateMarqueeSelection({ static_cast<float>(left), static_cast<float>(top), static_cast<float>(width), static_cast<float>(height) });
+        UpdateMarqueeVisualAndSelection();
     }
 
     // ==================== macOS Finder "前往文件夹" (Ctrl+Shift+G) ====================
@@ -7659,6 +8443,8 @@ constexpr UINT kRecycleBinFsChangedMsg = WM_APP + 0x43;
         MoreSortAscItem().Text(HTr(L"升序", L"Ascending"));
         MoreSortDescItem().Text(HTr(L"降序", L"Descending"));
         MoreSettingsItem().Text(HTr(L"Founder 设置", L"Founder Settings"));
+        MoreUseAsDefaultsItem().Text(HTr(L"设为默认", L"Use as Defaults"));
+        MoreResetFolderDefaultsItem().Text(HTr(L"恢复默认", L"Reset to Defaults"));
 
         // Search
         ToolTipService::SetToolTip(SearchToggleBtn(), box_value(HTr(L"搜索 (Ctrl+F)", L"Search (Ctrl+F)")));
