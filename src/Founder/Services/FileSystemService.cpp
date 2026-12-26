@@ -507,26 +507,47 @@ namespace FounderCore
         return items;
     }
 
-    std::vector<FileEntry> FileSystemService::SearchDirectory(std::wstring const& rootPath, std::wstring const& query, bool recursive, std::atomic<bool> const& cancelFlag, size_t maxResults)
+    std::vector<FileEntry> FileSystemService::SearchDirectory(
+        std::wstring const& rootPath,
+        std::wstring const& query,
+        bool recursive,
+        std::atomic<bool> const& cancelFlag,
+        size_t maxResults,
+        bool showHidden,
+        bool showDotFiles,
+        std::function<void(std::vector<FileEntry>)> onProgress)
     {
         std::vector<FileEntry> out;
         if (query.empty()) return out;
         auto qLower = ToLower(query);
 
-        std::vector<std::wstring> stack;
+        // Breadth-first traversal so immediate/shallow matches appear in milliseconds
+        // instead of getting stuck deep inside nested cache/build trees.
+        std::deque<std::pair<std::wstring, int>> queue;
         if (rootPath == L"THIS_PC")
         {
-            for (auto const& d : GetDrives()) stack.push_back(d.rootPath);
+            for (auto const& d : GetDrives()) queue.emplace_back(d.rootPath, 0);
         }
-        else
+        else if (!rootPath.empty() && rootPath.rfind(L"founder://", 0) != 0 && rootPath.rfind(L"TAG:", 0) != 0)
         {
-            stack.push_back(rootPath);
+            queue.emplace_back(rootPath, 0);
         }
 
-        while (!stack.empty() && !cancelFlag.load() && out.size() < maxResults)
+        uint64_t startMs = GetTickCount64();
+        uint64_t lastReportMs = startMs;
+        size_t lastReportedCount = 0;
+        size_t visitedDirs = 0;
+        constexpr size_t kMaxVisitedDirs = 12000;
+        constexpr uint64_t kMaxSearchMs = 8000;
+
+        while (!queue.empty() && !cancelFlag.load() && out.size() < maxResults && visitedDirs < kMaxVisitedDirs)
         {
-            std::wstring dir = std::move(stack.back());
-            stack.pop_back();
+            uint64_t nowMs = GetTickCount64();
+            if (nowMs - startMs > kMaxSearchMs) break;
+
+            auto [dir, depth] = std::move(queue.front());
+            queue.pop_front();
+            ++visitedDirs;
 
             std::wstring search = dir;
             if (!search.empty() && search.back() != L'\\') search += L'\\';
@@ -541,6 +562,11 @@ namespace FounderCore
             {
                 if (cancelFlag.load() || out.size() >= maxResults) break;
                 if (wcscmp(fd.cFileName, L".") == 0 || wcscmp(fd.cFileName, L"..") == 0) continue;
+
+                bool isHiddenOrSys = (fd.dwFileAttributes & (FILE_ATTRIBUTE_HIDDEN | FILE_ATTRIBUTE_SYSTEM)) != 0;
+                bool isDot = (fd.cFileName[0] == L'.');
+                if (!showHidden && isHiddenOrSys) continue;
+                if (!showDotFiles && isDot) continue;
 
                 bool isDir = (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
                 std::wstring full = base + fd.cFileName;
@@ -559,21 +585,49 @@ namespace FounderCore
                     fe.sizeBytes = isDir ? 0 : sz.QuadPart;
                     fe.sizeText = isDir ? L"--" : FormatSize(fe.sizeBytes);
                     fe.dateModifiedText = FormatFileTime(fd.ftLastWriteTime);
+                    fe.dateCreatedText = FormatFileTime(fd.ftCreationTime);
+                    ULARGE_INTEGER mt{}, ct{}, at{};
+                    mt.LowPart = fd.ftLastWriteTime.dwLowDateTime;
+                    mt.HighPart = fd.ftLastWriteTime.dwHighDateTime;
+                    ct.LowPart = fd.ftCreationTime.dwLowDateTime;
+                    ct.HighPart = fd.ftCreationTime.dwHighDateTime;
+                    at.LowPart = fd.ftLastAccessTime.dwLowDateTime;
+                    at.HighPart = fd.ftLastAccessTime.dwHighDateTime;
+                    fe.modifiedTicks = static_cast<int64_t>(mt.QuadPart);
+                    fe.createdTicks = static_cast<int64_t>(ct.QuadPart);
+                    fe.accessedTicks = static_cast<int64_t>(at.QuadPart);
                     fe.iconGlyph = GetGlyphForExtension(fe.extension, isDir);
                     out.push_back(std::move(fe));
                 }
 
                 if (recursive && isDir && !(fd.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT))
                 {
-                    // Skip massive system folders for snappy UX
-                    if (_wcsicmp(fd.cFileName, L"Windows") != 0 && _wcsicmp(fd.cFileName, L"$Recycle.Bin") != 0 && _wcsicmp(fd.cFileName, L"node_modules") != 0 && _wcsicmp(fd.cFileName, L".git") != 0)
+                    // Skip massive system/dependency/build trees for snappy Finder-like search
+                    if (_wcsicmp(fd.cFileName, L"Windows") != 0 &&
+                        _wcsicmp(fd.cFileName, L"WinSxS") != 0 &&
+                        _wcsicmp(fd.cFileName, L"$Recycle.Bin") != 0 &&
+                        _wcsicmp(fd.cFileName, L"node_modules") != 0 &&
+                        _wcsicmp(fd.cFileName, L".git") != 0 &&
+                        (showHidden || _wcsicmp(fd.cFileName, L"AppData") != 0))
                     {
-                        stack.push_back(full);
+                        queue.emplace_back(std::move(full), depth + 1);
                     }
                 }
             } while (FindNextFileW(hFind, &fd));
 
             FindClose(hFind);
+
+            // Stream progressive updates: immediately after depth 0 or every ~140ms when new matches arrive
+            if (onProgress && !cancelFlag.load() && out.size() > lastReportedCount)
+            {
+                uint64_t tNow = GetTickCount64();
+                if (depth == 0 || (tNow - lastReportMs) >= 140)
+                {
+                    lastReportedCount = out.size();
+                    lastReportMs = tNow;
+                    onProgress(out);
+                }
+            }
         }
         return out;
     }

@@ -76,7 +76,15 @@ namespace FounderCore
         static std::vector<FileEntry> ListDirectory(std::wstring const& path, bool showHidden, bool showExtensions, bool showDotFiles = false);
         static std::vector<FileEntry> ListShellVirtualFolder(REFKNOWNFOLDERID rfid, bool isRecycleBin);
         static std::vector<FileEntry> ListTagVirtualFolder(std::wstring const& tagName, bool showExtensions);
-        static std::vector<FileEntry> SearchDirectory(std::wstring const& rootPath, std::wstring const& query, bool recursive, std::atomic<bool> const& cancelFlag, size_t maxResults = 300);
+        static std::vector<FileEntry> SearchDirectory(
+            std::wstring const& rootPath,
+            std::wstring const& query,
+            bool recursive,
+            std::atomic<bool> const& cancelFlag,
+            size_t maxResults = 300,
+            bool showHidden = false,
+            bool showDotFiles = false,
+            std::function<void(std::vector<FileEntry>)> onProgress = nullptr);
 
         static std::wstring FormatSize(uint64_t bytes);
         static std::wstring FormatFileTime(FILETIME const& ft);
