@@ -11,7 +11,7 @@
     <a href="LICENSE"><img src="https://img.shields.io/badge/License-GPL--3.0-blue.svg" alt="License: GPL-3.0" /></a>
     <img src="https://img.shields.io/badge/Platform-Windows%2011%20x64-0078D6.svg" alt="Platform: Windows 11 x64" />
     <img src="https://img.shields.io/badge/Built%20with-C%2B%2B20%20%7C%20WinUI%203-7B42BC.svg" alt="C++20 / WinUI 3" />
-    <img src="https://img.shields.io/badge/Release-v1.0.0-brightgreen.svg" alt="Release v1.0.0" />
+    <a href="https://github.com/zxss702/Founder/releases/latest"><img src="https://img.shields.io/github/v/release/zxss702/Founder" alt="Latest release" /></a>
   </p>
 
   <p>
@@ -23,6 +23,26 @@
     <a href="CONTRIBUTING.md">参与贡献</a>
   </p>
 </div>
+
+---
+
+# Founder：Windows 11 文件管理器
+
+Founder 是一款开源的 Windows 11 文件管理器，也是 Windows 文件资源管理器的替代选择。它借鉴 macOS Finder，使用 C++20 和 WinUI 3 构建，提供快速查看、分栏视图和彩色标签等功能。
+
+## 常见问题
+
+### Founder 支持哪些 Windows 版本？
+
+Founder 需要 Windows 11 x64，版本 22000 或更高。
+
+### 如何安装 Founder？
+
+从 GitHub Releases 下载 ZIP，解压后以管理员身份运行 Install.bat，以信任自签名证书并安装应用。
+
+### Founder 可以设为默认文件管理器吗？
+
+可以。在应用中将 Founder 设为默认文件管理器，也可以随时切换回 Windows 文件资源管理器。
 
 ---
 
