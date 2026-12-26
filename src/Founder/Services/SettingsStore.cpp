@@ -243,6 +243,7 @@ namespace FounderCore
                 if (vec.empty()) m_pathToTags.erase(key);
             }
         }
+        LoadFolderViewPrefs();
     }
 
     void SettingsStore::Save() const
@@ -711,6 +712,260 @@ namespace FounderCore
     void SettingsStore::SetSidebarFavoritesOrder(std::vector<std::wstring> order)
     {
         m_settings.sidebarFavoritesOrder = std::move(order);
+        Save();
+    }
+
+
+
+    // ---------------------------------------------------------------------
+    // Per-folder view & sort memory (macOS Finder style)
+    // File: <config dir>\folder_views.txt, UTF-8, one folder per line:
+    //   <path>\t<viewMode|->\t<sortColumn|->\t<sortAsc|->\t<lastUsed FILETIME>
+    // ---------------------------------------------------------------------
+    namespace
+    {
+        constexpr size_t kMaxFolderViewPrefs = 2000;
+        constexpr wchar_t kFolderViewPrefsFile[] = L"folder_views.txt";
+
+        uint64_t NowFileTimeTicks()
+        {
+            FILETIME ft{};
+            GetSystemTimeAsFileTime(&ft);
+            return (static_cast<uint64_t>(ft.dwHighDateTime) << 32) | ft.dwLowDateTime;
+        }
+
+        bool IsVirtualLocationPath(std::wstring const& p)
+        {
+            auto startsWithNoCase = [&](wchar_t const* prefix) {
+                size_t n = wcslen(prefix);
+                return p.size() >= n && _wcsnicmp(p.c_str(), prefix, n) == 0;
+            };
+            if (startsWithNoCase(L"founder://") || startsWithNoCase(L"TAG:") || startsWithNoCase(L"SEARCH:")) return true;
+            if (startsWithNoCase(L"shell:") || startsWithNoCase(L"::")) return true;
+            return _wcsicmp(p.c_str(), L"THIS_PC") == 0 || _wcsicmp(p.c_str(), L"RECENTS") == 0 || _wcsicmp(p.c_str(), L"APPS") == 0;
+        }
+
+        std::wstring TrimWs(std::wstring s)
+        {
+            auto ws = [](wchar_t c) { return c == L' ' || c == L'\t' || c == L'\r' || c == L'\n'; };
+            size_t b = 0, e = s.size();
+            while (b < e && ws(s[b])) ++b;
+            while (e > b && ws(s[e - 1])) --e;
+            return s.substr(b, e - b);
+        }
+
+        std::optional<int> ParseOptInt(std::string const& s, int lo, int hi)
+        {
+            if (s.empty() || s == "-") return std::nullopt;
+            try { return std::clamp(std::stoi(s), lo, hi); } catch (...) { return std::nullopt; }
+        }
+    }
+
+    std::wstring SettingsStore::NormalizeFolderPrefsKey(std::wstring path)
+    {
+        path = TrimWs(std::move(path));
+        if (path.empty()) return path;
+
+        if (path.size() >= 4 && _wcsnicmp(path.c_str(), L"zip:", 4) == 0)
+        {
+            // zip://<archive path>[|<internal path with '/'>]
+            std::wstring rest = path.substr(4);
+            while (!rest.empty() && (rest.front() == L'/' || rest.front() == L'\\')) rest.erase(rest.begin());
+            auto bar = rest.find(L'|');
+            std::wstring archive = (bar == std::wstring::npos) ? rest : rest.substr(0, bar);
+            std::wstring inner = (bar == std::wstring::npos) ? L"" : rest.substr(bar + 1);
+            std::replace(archive.begin(), archive.end(), L'/', L'\\');
+            std::replace(inner.begin(), inner.end(), L'\\', L'/');
+            while (archive.size() > 3 && archive.back() == L'\\') archive.pop_back();
+            while (!inner.empty() && inner.back() == L'/') inner.pop_back();
+            path = L"zip://" + archive + (inner.empty() ? L"" : L"|" + inner);
+        }
+        else if (!IsVirtualLocationPath(path))
+        {
+            std::replace(path.begin(), path.end(), L'/', L'\\');
+            // Collapse duplicated separators, keeping the leading "\\" of UNC paths.
+            std::wstring collapsed;
+            collapsed.reserve(path.size());
+            for (size_t i = 0; i < path.size(); ++i)
+            {
+                if (path[i] == L'\\' && !collapsed.empty() && collapsed.back() == L'\\' && !(i == 1 && collapsed.size() == 1))
+                    continue;
+                collapsed.push_back(path[i]);
+            }
+            path = std::move(collapsed);
+            // Strip trailing separators except for drive roots like "C:\".
+            while (path.size() > 3 && path.back() == L'\\') path.pop_back();
+            if (path.size() == 2 && path[1] == L':') path.push_back(L'\\');
+        }
+
+        if (!path.empty())
+            CharLowerBuffW(path.data(), static_cast<DWORD>(path.size()));
+        return path;
+    }
+
+    void SettingsStore::LoadFolderViewPrefs()
+    {
+        m_folderViewPrefs.clear();
+        m_folderKeyToOrigPath.clear();
+        auto dir = std::filesystem::path(GetConfigDir());
+        std::ifstream in(dir / kFolderViewPrefsFile, std::ios::binary);
+        if (!in.is_open()) return;
+        std::string line;
+        while (std::getline(in, line))
+        {
+            if (!line.empty() && line.back() == '\r') line.pop_back();
+            if (line.empty() || line[0] == '#') continue;
+            std::vector<std::string> parts;
+            size_t start = 0;
+            while (true)
+            {
+                auto tab = line.find('\t', start);
+                if (tab == std::string::npos) { parts.push_back(line.substr(start)); break; }
+                parts.push_back(line.substr(start, tab - start));
+                start = tab + 1;
+            }
+            if (parts.size() < 4) continue;
+            auto orig = Utf8ToWide(parts[0]);
+            auto key = NormalizeFolderPrefsKey(orig);
+            if (key.empty()) continue;
+            FolderViewPrefs fp;
+            fp.viewMode = ParseOptInt(parts[1], 0, 3);
+            fp.sortColumn = ParseOptInt(parts[2], 0, 8);
+            if (parts[3] == "0") fp.sortAscending = false;
+            else if (parts[3] == "1") fp.sortAscending = true;
+            if (fp.sortColumn.has_value() != fp.sortAscending.has_value())
+            {
+                // Sort key and direction are always stored together.
+                fp.sortColumn.reset();
+                fp.sortAscending.reset();
+            }
+            if (parts.size() >= 5)
+            {
+                try { fp.lastUsed = std::stoull(parts[4]); } catch (...) { fp.lastUsed = 0; }
+            }
+            if (fp.Empty()) continue;
+            m_folderViewPrefs[key] = fp;
+            m_folderKeyToOrigPath[key] = orig;
+        }
+        TrimFolderViewPrefs();
+    }
+
+    void SettingsStore::TrimFolderViewPrefs()
+    {
+        if (m_folderViewPrefs.size() <= kMaxFolderViewPrefs) return;
+        std::vector<std::pair<uint64_t, std::wstring>> order;
+        order.reserve(m_folderViewPrefs.size());
+        for (auto const& [k, v] : m_folderViewPrefs) order.emplace_back(v.lastUsed, k);
+        std::sort(order.begin(), order.end(), [](auto const& a, auto const& b) { return a.first < b.first; });
+        size_t removeCount = m_folderViewPrefs.size() - kMaxFolderViewPrefs;
+        for (size_t i = 0; i < removeCount; ++i)
+        {
+            m_folderViewPrefs.erase(order[i].second);
+            m_folderKeyToOrigPath.erase(order[i].second);
+        }
+    }
+
+    void SettingsStore::SaveFolderViewPrefs() const
+    {
+        auto dir = std::filesystem::path(GetConfigDir());
+        auto target = dir / kFolderViewPrefsFile;
+        auto tmp = dir / L"folder_views.txt.tmp";
+        {
+            std::ofstream out(tmp, std::ios::binary | std::ios::trunc);
+            if (!out.is_open()) return;
+            out << "#v1\n";
+            for (auto const& [k, fp] : m_folderViewPrefs)
+            {
+                if (fp.Empty()) continue;
+                auto it = m_folderKeyToOrigPath.find(k);
+                std::wstring const& outPath = (it != m_folderKeyToOrigPath.end() && !it->second.empty()) ? it->second : k;
+                out << WideToUtf8(outPath) << "\t";
+                if (fp.viewMode) out << *fp.viewMode; else out << "-";
+                out << "\t";
+                if (fp.sortColumn) out << *fp.sortColumn; else out << "-";
+                out << "\t";
+                if (fp.sortAscending) out << (*fp.sortAscending ? "1" : "0"); else out << "-";
+                out << "\t" << fp.lastUsed << "\n";
+            }
+            out.flush();
+            if (!out.good()) { out.close(); std::error_code ec; std::filesystem::remove(tmp, ec); return; }
+        }
+        // Atomic replace so a crash mid-write never leaves a truncated file.
+        if (!MoveFileExW(tmp.c_str(), target.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH))
+        {
+            std::error_code ec;
+            std::filesystem::remove(tmp, ec);
+        }
+    }
+
+    EffectiveFolderView SettingsStore::ResolveFolderView(std::wstring const& path) const
+    {
+        EffectiveFolderView eff;
+        eff.viewMode = std::clamp(m_settings.lastViewMode, 0, 3);
+        eff.sortColumn = std::clamp(m_settings.lastSortColumn, 0, 8);
+        eff.sortAscending = m_settings.lastSortAsc;
+        auto key = NormalizeFolderPrefsKey(path);
+        if (key.empty()) return eff;
+        auto it = m_folderViewPrefs.find(key);
+        if (it == m_folderViewPrefs.end()) return eff;
+        if (it->second.viewMode) eff.viewMode = std::clamp(*it->second.viewMode, 0, 3);
+        if (it->second.sortColumn && it->second.sortAscending)
+        {
+            eff.sortColumn = std::clamp(*it->second.sortColumn, 0, 8);
+            eff.sortAscending = *it->second.sortAscending;
+        }
+        return eff;
+    }
+
+    bool SettingsStore::HasFolderViewPrefs(std::wstring const& path) const
+    {
+        auto key = NormalizeFolderPrefsKey(path);
+        if (key.empty()) return false;
+        auto it = m_folderViewPrefs.find(key);
+        return it != m_folderViewPrefs.end() && !it->second.Empty();
+    }
+
+    void SettingsStore::RememberFolderViewMode(std::wstring const& path, int viewMode)
+    {
+        auto key = NormalizeFolderPrefsKey(path);
+        if (key.empty() || key.rfind(L"search:", 0) == 0) return;
+        auto& fp = m_folderViewPrefs[key];
+        fp.viewMode = std::clamp(viewMode, 0, 3);
+        fp.lastUsed = NowFileTimeTicks();
+        m_folderKeyToOrigPath[key] = TrimWs(path);
+        TrimFolderViewPrefs();
+        SaveFolderViewPrefs();
+    }
+
+    void SettingsStore::RememberFolderSort(std::wstring const& path, int sortColumn, bool sortAscending)
+    {
+        auto key = NormalizeFolderPrefsKey(path);
+        if (key.empty() || key.rfind(L"search:", 0) == 0) return;
+        auto& fp = m_folderViewPrefs[key];
+        fp.sortColumn = std::clamp(sortColumn, 0, 8);
+        fp.sortAscending = sortAscending;
+        fp.lastUsed = NowFileTimeTicks();
+        m_folderKeyToOrigPath[key] = TrimWs(path);
+        TrimFolderViewPrefs();
+        SaveFolderViewPrefs();
+    }
+
+    void SettingsStore::ClearFolderViewPrefs(std::wstring const& path)
+    {
+        auto key = NormalizeFolderPrefsKey(path);
+        if (key.empty()) return;
+        if (m_folderViewPrefs.erase(key) > 0)
+        {
+            m_folderKeyToOrigPath.erase(key);
+            SaveFolderViewPrefs();
+        }
+    }
+
+    void SettingsStore::SetGlobalViewSortDefaults(int viewMode, int sortColumn, bool sortAscending)
+    {
+        m_settings.lastViewMode = std::clamp(viewMode, 0, 3);
+        m_settings.lastSortColumn = std::clamp(sortColumn, 0, 8);
+        m_settings.lastSortAsc = sortAscending;
         Save();
     }
 

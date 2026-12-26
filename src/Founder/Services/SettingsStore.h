@@ -68,6 +68,26 @@ namespace FounderCore
         std::vector<std::wstring> sidebarFavoritesOrder; // Custom drag-reordered sidebar item keys
     };
 
+    // macOS Finder-style per-folder view & sort memory.
+    // A field is only set when the user explicitly changed it in that folder;
+    // unset fields fall back to the global defaults (lastViewMode / lastSortColumn / lastSortAsc).
+    struct FolderViewPrefs
+    {
+        std::optional<int> viewMode;      // 0=Icon, 1=List, 2=Column, 3=Gallery
+        std::optional<int> sortColumn;    // same numbering as AppSettings::lastSortColumn
+        std::optional<bool> sortAscending;
+        uint64_t lastUsed{ 0 };           // FILETIME ticks, used for LRU trimming
+
+        bool Empty() const { return !viewMode && !sortColumn && !sortAscending; }
+    };
+
+    struct EffectiveFolderView
+    {
+        int viewMode{ 0 };
+        int sortColumn{ 0 };
+        bool sortAscending{ true };
+    };
+
     class SettingsStore
     {
     public:
@@ -116,6 +136,16 @@ namespace FounderCore
         void SetSidebarFavoritesOrder(std::vector<std::wstring> order);
         void ReorderTagDefinitions(std::vector<std::wstring> const& orderedNames);
 
+        // Per-folder view & sort memory (persisted in folder_views.txt next to settings.ini)
+        static std::wstring NormalizeFolderPrefsKey(std::wstring path);
+        EffectiveFolderView ResolveFolderView(std::wstring const& path) const;
+        bool HasFolderViewPrefs(std::wstring const& path) const;
+        void RememberFolderViewMode(std::wstring const& path, int viewMode);
+        void RememberFolderSort(std::wstring const& path, int sortColumn, bool sortAscending);
+        void ClearFolderViewPrefs(std::wstring const& path);
+        void SetGlobalViewSortDefaults(int viewMode, int sortColumn, bool sortAscending);
+        size_t FolderViewPrefsCount() const { return m_folderViewPrefs.size(); }
+
         // Change notification
         void NotifyChanged();
         size_t Subscribe(std::function<void()> cb);
@@ -131,6 +161,11 @@ namespace FounderCore
         std::vector<std::wstring> m_favoriteTagNames;
         std::unordered_map<std::wstring, std::vector<std::wstring>> m_pathToTags;
         std::unordered_map<std::wstring, std::wstring> m_keyToOrigPath;
+        std::unordered_map<std::wstring, FolderViewPrefs> m_folderViewPrefs;
+        std::unordered_map<std::wstring, std::wstring> m_folderKeyToOrigPath;
+        void LoadFolderViewPrefs();
+        void SaveFolderViewPrefs() const;
+        void TrimFolderViewPrefs();
         std::unordered_map<size_t, std::function<void()>> m_listeners;
         size_t m_nextListenerId{ 1 };
     };
