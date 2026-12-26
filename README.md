@@ -11,7 +11,7 @@
     <a href="LICENSE"><img src="https://img.shields.io/badge/License-GPL--3.0-blue.svg" alt="License: GPL-3.0" /></a>
     <img src="https://img.shields.io/badge/Platform-Windows%2011%20x64-0078D6.svg" alt="Platform: Windows 11 x64" />
     <img src="https://img.shields.io/badge/Built%20with-C%2B%2B20%20%7C%20WinUI%203-7B42BC.svg" alt="C++20 / WinUI 3" />
-    <img src="https://img.shields.io/badge/Release-v1.0.0-brightgreen.svg" alt="Release v1.0.0" />
+    <a href="https://github.com/zxss702/Founder/releases/latest"><img src="https://img.shields.io/github/v/release/zxss702/Founder" alt="Latest release" /></a>
   </p>
 
   <p>
@@ -23,6 +23,22 @@
     <a href="CONTRIBUTING.md">Contributing</a>
   </p>
 </div>
+
+# Founder: Windows 11 File Manager
+
+Founder is an open-source file manager and File Explorer alternative for Windows 11, inspired by macOS Finder. Built with C++20 and WinUI 3, it includes Quick Look, Column View and color tags.
+
+## Common questions
+
+### Which Windows version does Founder support?
+Founder requires Windows 11 x64, build 22000 or later.
+
+### How do I install Founder?
+Download the ZIP from GitHub Releases, extract it, and run Install.bat as administrator to trust the self-signed certificate and install the app.
+
+### Can Founder be the default file manager?
+Yes. You can set Founder as the default file manager in the app and switch back to File Explorer at any time.
+
 
 ---
 
