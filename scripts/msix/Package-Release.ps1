@@ -171,32 +171,41 @@ try {
     } else { $null }
 
     $certificate = $null
-    if ($state -and $state.Thumbprint) {
-        $certificate = Get-Item -LiteralPath ("Cert:\CurrentUser\My\" + $state.Thumbprint) -ErrorAction SilentlyContinue
-    }
-    if (-not $certificate) {
-        $existing = @(Get-ChildItem Cert:\CurrentUser\My | Where-Object {
-            $_.Subject -eq 'CN=Founder' -and $_.FriendlyName -eq 'Founder MSIX signing' -and $_.HasPrivateKey -and $_.NotAfter -gt (Get-Date)
-        })
-        if ($existing.Count -ge 1) {
-            $certificate = $existing[0]
-        } else {
-            Write-Host 'Creating new persistent self-signed MSIX code-signing certificate (CN=Founder)...'
-            $certParams = @{
-                Type = 'Custom'
-                Subject = 'CN=Founder'
-                FriendlyName = 'Founder MSIX signing'
-                KeyUsage = 'DigitalSignature'
-                KeyAlgorithm = 'RSA'
-                KeyLength = 3072
-                HashAlgorithm = 'SHA256'
-                KeyExportPolicy = 'Exportable'
-                CertStoreLocation = 'Cert:\CurrentUser\My'
-                NotAfter = (Get-Date).AddYears(5)
-                TextExtension = @('2.5.29.37={text}1.3.6.1.5.5.7.3.3', '2.5.29.19={text}')
-            }
-            $certificate = New-SelfSignedCertificate @certParams
+    $x509Store = New-Object System.Security.Cryptography.X509Certificates.X509Store('My', 'CurrentUser')
+    try {
+        $x509Store.Open([System.Security.Cryptography.X509Certificates.OpenFlags]::ReadOnly)
+        if ($state -and $state.Thumbprint) {
+            $byThumb = @($x509Store.Certificates | Where-Object {
+                $_.Thumbprint -eq $state.Thumbprint -and $_.HasPrivateKey -and $_.NotAfter -gt (Get-Date)
+            })
+            if ($byThumb.Count -ge 1) { $certificate = $byThumb[0] }
         }
+        if (-not $certificate) {
+            $existing = @($x509Store.Certificates | Where-Object {
+                $_.Subject -eq 'CN=Founder' -and $_.FriendlyName -eq 'Founder MSIX signing' -and $_.HasPrivateKey -and $_.NotAfter -gt (Get-Date)
+            })
+            if ($existing.Count -ge 1) { $certificate = $existing[0] }
+        }
+    } finally {
+        $x509Store.Close()
+    }
+
+    if (-not $certificate) {
+        Write-Host 'Creating new persistent self-signed MSIX code-signing certificate (CN=Founder)...'
+        $certParams = @{
+            Type = 'Custom'
+            Subject = 'CN=Founder'
+            FriendlyName = 'Founder MSIX signing'
+            KeyUsage = 'DigitalSignature'
+            KeyAlgorithm = 'RSA'
+            KeyLength = 3072
+            HashAlgorithm = 'SHA256'
+            KeyExportPolicy = 'Exportable'
+            CertStoreLocation = 'Cert:\CurrentUser\My'
+            NotAfter = (Get-Date).AddYears(5)
+            TextExtension = @('2.5.29.37={text}1.3.6.1.5.5.7.3.3', '2.5.29.19={text}')
+        }
+        $certificate = New-SelfSignedCertificate @certParams
     }
 
     if (-not $certificate.HasPrivateKey -or $certificate.NotAfter -le (Get-Date)) {
@@ -215,7 +224,7 @@ try {
     $cerPath = Join-Path $releaseDir $cerName
     $msixPath = Join-Path $releaseDir $msixName
 
-    Export-Certificate -Cert $certificate -FilePath $cerPath -Force | Out-Null
+    [IO.File]::WriteAllBytes($cerPath, $certificate.Export([System.Security.Cryptography.X509Certificates.X509ContentType]::Cert))
     # Build resources.pri that maps the icon variants (scale + targetsize altform-unplated/lightunplated).
     $priConfig = Join-Path $stage 'priconfig.xml'
     $makePri = Join-Path $sdkBin 'makepri.exe'

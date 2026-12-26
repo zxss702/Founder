@@ -1,5 +1,6 @@
 @echo off
 setlocal DisableDelayedExpansion
+set "PSModulePath="
 if not "%~1"=="" goto :run_with_args
 
 set "FOUNDER_VER="
